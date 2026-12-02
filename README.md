@@ -162,9 +162,9 @@ match_rating_compare("Catherine", "Kathryn");            // true
 
 Empty or unencodable input never matches anything, including another empty or unencodable input:
 
-- empty string, whitespace-only, or cleaned-away punctuation → `false` / `0`, except `match_rating_compare` (next bullet)
+- empty string, whitespace-only, or cleaned-away punctuation → `false` / `0`, except that `match_rating_compare` accepts identical inputs of two or more characters (next bullet)
 - `dm_soundex_match` also ignores the padded `"000000"` sentinel the encoder emits for non-empty unencodable input; both sides must have actually matched a rule. Pure vowels that encode as `"000000"` *do* match each other (`"A"`/`"E"`), but never match unencodable `"000000"` (`"A"`/`"1"`)
-- `match_rating_compare` short-circuits identical raw strings (ASCII case-insensitive) to `true` before cleaning, matching Commons Codec, so `match_rating_compare(".,-", ".,-")` is `true` even though cleaning removes everything; non-identical cleaned-empty pairs and trivial single-character inputs still return `false`
+- `match_rating_compare` first returns `false` when either input has zero or one character, even when both are identical, so `("", "")` and `("é", "é")` are `false`. It counts UTF-8 code points, and each byte of malformed UTF-8 as one. Then, matching Commons Codec, it short-circuits identical raw strings (ASCII case-insensitive) to `true` before cleaning, so `match_rating_compare(".,-", ".,-")` is `true` even though cleaning removes everything; non-identical cleaned-empty pairs still return `false`
 - `double_metaphone_match` counts a name as unencodable only when *both* its codes are empty. A word-final `W` after a non-initial vowel gives an empty primary with a live alternate (`"-EW"` → `""`/`"F"`), which still crosses at strength `1`, in either argument order
 
 ## Usage
