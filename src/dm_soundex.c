@@ -271,12 +271,64 @@ static int *g_dms_order;       /* [dm_rules_count] rule indices grouped by first
 static int  g_dms_off[256];
 static int  g_dms_cnt[256];
 
+typedef struct {
+	uint32_t cp;
+	const char *to;
+	size_t to_len;
+} dms_fold_entry;
+
+static dms_fold_entry g_dms_folds[sizeof(dm_foldings) / sizeof(dm_foldings[0])];
+static size_t g_dms_folds_count;
+
+static void dms_init_folds(void)
+{
+	g_dms_folds_count = 0;
+	for (size_t f = 0; f < dm_foldings_count; f++) {
+		const dm_folding *fold = &dm_foldings[f];
+		char bytes[DMS_CAP_FOLD_FROM];
+		int consumed;
+		uint32_t cp = ph_u8_next(fold->from, (size_t) fold->from_len, &consumed);
+		size_t pos;
+
+		/* Only a non-ASCII code point with the original canonical spelling
+		 * can reach the lookup. The former byte scan could not match other keys. */
+		if (cp < 0x80 || consumed != fold->from_len
+				|| ph_u8_encode_cp(cp, bytes) != fold->from_len) {
+			continue;
+		}
+		/* Stable insertion keeps the first rule for duplicate keys. */
+		pos = g_dms_folds_count++;
+		while (pos > 0 && g_dms_folds[pos - 1].cp > cp) {
+			g_dms_folds[pos] = g_dms_folds[pos - 1];
+			pos--;
+		}
+		g_dms_folds[pos].cp = cp;
+		g_dms_folds[pos].to = fold->to;
+		g_dms_folds[pos].to_len = strlen(fold->to);
+	}
+}
+
+static const dms_fold_entry *dms_find_fold(uint32_t cp)
+{
+	size_t lo = 0, hi = g_dms_folds_count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (g_dms_folds[mid].cp < cp) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return lo < g_dms_folds_count && g_dms_folds[lo].cp == cp ? &g_dms_folds[lo] : NULL;
+}
+
 void dms_minit(void)
 {
 	size_t r;
 	int b, pos;
 	int fillpos[256];
 
+	dms_init_folds();
 	g_dms_plen   = pemalloc(dm_rules_count * sizeof(int), 1);
 	g_dms_order  = pemalloc(dm_rules_count * sizeof(int), 1);
 
@@ -376,20 +428,13 @@ static void dms_cleanup(const char *s, size_t len, dms_buf *out)
 		}
 
 		{
-			char tmp[DMS_CAP_FOLD_FROM];
-			int tl = ph_u8_encode_cp(cp, tmp);
-			int folded = 0;
-			size_t f;
-			for (f = 0; f < dm_foldings_count; f++) {
-				if (dm_foldings[f].from_len == tl
-						&& memcmp(dm_foldings[f].from, tmp, (size_t) tl) == 0) {
-					dms_buf_append(out, dm_foldings[f].to, strlen(dm_foldings[f].to));
-					folded = 1;
-					break;
-				}
-			}
-			if (!folded) {
-				dms_buf_append(out, tmp, (size_t) tl);
+			const dms_fold_entry *fold = dms_find_fold(cp);
+			if (fold != NULL) {
+				dms_buf_append(out, fold->to, fold->to_len);
+			} else {
+				char tmp[DMS_CAP_FOLD_FROM];
+				int width = ph_u8_encode_cp(cp, tmp);
+				dms_buf_append(out, tmp, (size_t) width);
 			}
 		}
 	}

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- `dm_soundex()` and `dm_soundex_match()` look up non-ASCII accent and
+  ligature foldings by code point instead of scanning the folding table.
+  Codes and match results are unchanged.
+
 ## [0.5.0] - 2026-11-20
 
 ### Added
