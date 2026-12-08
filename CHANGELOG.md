@@ -11,9 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `match_rating()` and `match_rating_compare()` do less work checking the
   first code point and clean ASCII name bytes with one lookup per byte that
-  reaches the encoder. On mixed surnames, encoding takes 36.1 ns instead of
-  51.8 ns per call and comparison 65.8 ns instead of 85.8 ns. Codes and
-  match results are unchanged.
+  reaches the encoder. On mixed surnames, encoding drops from 51.8 to 36.1 ns
+  per call on x86-64 and from 91.5 to 78.6 ns on aarch64, and comparison from
+  85.8 to 65.8 ns and from 187.3 to 166.3 ns. Codes and match results are
+  unchanged.
 - `dm_soundex()` and `dm_soundex_match()` look up non-ASCII accent and
   ligature foldings by code point instead of scanning the folding table.
   Codes and match results are unchanged.
