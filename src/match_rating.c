@@ -76,30 +76,43 @@ static char mra_deaccent(uint32_t cp)
 	}
 }
 
-static int mra_is_space(unsigned char c)
-{
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
+/* Uppercase ASCII and map stripped whitespace/punctuation to a space.
+ * NUL, digits and all other punctuation keep their original byte. */
+static const unsigned char mra_ascii_clean[128] = {
+	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+	0x08, 0x20, 0x20, 0x20, 0x20, 0x20, 0x0e, 0x0f,
+	0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+	0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+	0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x20, 0x20,
+	0x28, 0x29, 0x2a, 0x2b, 0x20, 0x20, 0x20, 0x2f,
+	0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+	0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+	0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+	0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+	0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+	0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+	0x60, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+	0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+	0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+	0x58, 0x59, 0x5a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f,
+};
 
-/* Count code points so a multibyte letter remains trivial input. */
+/* Decoding only the first character is enough: any remaining byte starts a
+ * second code point (including the Latin-1 fallback for invalid UTF-8). */
 static int mra_trivial(const char *s, size_t len)
 {
-	size_t i = 0, cps = 0;
+	int clen;
 
-	while (i < len) {
-		int clen;
-		(void) ph_u8_next(s + i, len - i, &clen);
-		i += (size_t) clen;
-		if (++cps > 1) {
-			return 0;
-		}
+	if (len <= 1) {
+		return 1;
 	}
-	return 1;
+	(void) ph_u8_next(s, len, &clen);
+	return (size_t) clen == len;
 }
 
 /* Feed one cleaned character through vowel removal and non-overlapping
  * consonant-pair removal, retaining only the first three and last three bytes. */
-static void mra_append(char c, char out[6], size_t *n, char *pending)
+static zend_always_inline void mra_append(char c, char out[6], size_t *n, char *pending)
 {
 	if (*n != 0 && mra_is_vowel(c)) {
 		return;
@@ -126,18 +139,20 @@ static size_t mra_encode(const char *src, size_t len, char out[6])
 	char pending = 0;
 
 	while (i < len) {
+		unsigned char c = (unsigned char) src[i];
+		if (c < 0x80) {
+			i++;
+			c = mra_ascii_clean[c];
+			if (c != ' ') {
+				mra_append((char) c, out, &n, &pending);
+			}
+			continue;
+		}
+
 		int clen;
 		uint32_t cp = ph_u8_next(src + i, len - i, &clen);
 		i += (size_t) clen;
-
-		if (cp < 0x80) {
-			unsigned char c = (unsigned char) cp;
-			if (c == '-' || c == '&' || c == '\'' || c == '.' || c == ',' || mra_is_space(c)) {
-				continue;
-			}
-			mra_append((c >= 'a' && c <= 'z') ? (char) (c - ('a' - 'A')) : (char) c,
-				out, &n, &pending);
-		} else if (cp == 0x00DF) {
+		if (cp == 0x00DF) {
 			/* Uppercasing expands both UTF-8 ß and its Latin-1 fallback to SS. */
 			mra_append('S', out, &n, &pending);
 			mra_append('S', out, &n, &pending);

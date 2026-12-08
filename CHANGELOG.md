@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `match_rating()` and `match_rating_compare()` do less work checking the
+  first code point and clean ASCII name bytes with one lookup per byte that
+  reaches the encoder. Codes and match results are unchanged.
 - `dm_soundex()` and `dm_soundex_match()` look up non-ASCII accent and
   ligature foldings by code point instead of scanning the folding table.
   Codes and match results are unchanged.
