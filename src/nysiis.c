@@ -41,50 +41,44 @@ static size_t ny_clean(const char *src, size_t len, char *out)
 	return n;
 }
 
-static int ny_transcode(char prev, char curr, char next, char aNext, char *dst)
+/* Write lookahead replacements in place, so the next window sees them. */
+static zend_always_inline char ny_transcode(char prev, char curr, char next, char aNext, char *at)
 {
 	if (curr == 'E' && next == 'V') {
-		dst[0] = 'A'; dst[1] = 'F';
-		return 2;
+		at[1] = 'F';
+		return 'A';
 	}
 	if (ny_is_vowel(curr)) {
-		dst[0] = 'A';
-		return 1;
+		return 'A';
 	}
 	switch (curr) {
-	case 'Q': dst[0] = 'G'; return 1;
-	case 'Z': dst[0] = 'S'; return 1;
-	case 'M': dst[0] = 'N'; return 1;
+	case 'Q': return 'G';
+	case 'Z': return 'S';
+	case 'M': return 'N';
 	case 'K':
-		if (next == 'N') { dst[0] = 'N'; dst[1] = 'N'; return 2; }
-		dst[0] = 'C';
-		return 1;
+		if (next == 'N') { at[1] = 'N'; return 'N'; }
+		return 'C';
+	case 'S':
+		if (next == 'C' && aNext == 'H') { at[1] = at[2] = 'S'; }
+		break;
+	case 'P':
+		if (next == 'H') { at[1] = 'F'; return 'F'; }
+		break;
+	case 'H':
+		if (!ny_is_vowel(prev) || !ny_is_vowel(next)) { return prev; }
+		break;
+	case 'W':
+		if (ny_is_vowel(prev)) { return prev; }
+		break;
 	default:
 		break;
 	}
-	if (curr == 'S' && next == 'C' && aNext == 'H') {
-		dst[0] = 'S'; dst[1] = 'S'; dst[2] = 'S';
-		return 3;
-	}
-	if (curr == 'P' && next == 'H') {
-		dst[0] = 'F'; dst[1] = 'F';
-		return 2;
-	}
-	if (curr == 'H' && (!ny_is_vowel(prev) || !ny_is_vowel(next))) {
-		dst[0] = prev;
-		return 1;
-	}
-	if (curr == 'W' && ny_is_vowel(prev)) {
-		dst[0] = prev;
-		return 1;
-	}
-	dst[0] = curr;
-	return 1;
+	return curr;
 }
 
 static zend_string *ny_encode(const char *src, size_t srclen, zend_long max_length)
 {
-	char local[128];
+	char local[129];
 	char *s;
 	char *key;
 	zend_string *ret;
@@ -92,7 +86,7 @@ static zend_string *ny_encode(const char *src, size_t srclen, zend_long max_leng
 	zend_ulong stop_length = max_length > 0 ? (zend_ulong) max_length + 3 : (zend_ulong) -1;
 
 	/* Most names fit on the stack; keep the heap fallback for long input. */
-	s = srclen < sizeof(local) ? local : emalloc(srclen + 1);
+	s = srclen <= sizeof(local) - 2 ? local : emalloc(srclen + 2);
 	n = ny_clean(src, srclen, s);
 	if (n == 0) {
 		if (s != local) {
@@ -129,6 +123,9 @@ static zend_string *ny_encode(const char *src, size_t srclen, zend_long max_leng
 		}
 	}
 
+	/* The historical missing lookahead is a space. Pad after suffix rewrites. */
+	s[n] = s[n + 1] = ' ';
+
 	/* The key never grows past the current read position. Compact into s:
 	 * writes behind i cannot affect later windows, and a write at i keeps
 	 * the transcoded character needed as the next window's predecessor. */
@@ -139,16 +136,9 @@ static zend_string *ny_encode(const char *src, size_t srclen, zend_long max_leng
 	for (i = 1; i < n; i++) {
 		char prev = s[i - 1];
 		char curr = s[i];
-		char next = (i < n - 1) ? s[i + 1] : ' ';
-		char aNext = (i + 2 < n) ? s[i + 2] : ' ';
-		char tc[3];
-		int tlen = ny_transcode(prev, curr, next, aNext, tc);
-		int k;
-		/* The replacement overwrites s[i..] in place so later windows see it;
-		 * multi-char writes only fire when the lookahead chars exist. */
-		for (k = 0; k < tlen; k++) {
-			s[i + (size_t) k] = tc[k];
-		}
+		char next = s[i + 1];
+		char aNext = s[i + 2];
+		s[i] = ny_transcode(prev, curr, next, aNext, s + i);
 		if (s[i] != s[i - 1]) {
 			key[klen++] = s[i];
 			/* Final cleanup can touch the last three characters (AYS -> Y).
