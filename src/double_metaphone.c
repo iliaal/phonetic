@@ -157,9 +157,28 @@ static const char *dmet_fold_cp(unsigned cp)
 
 /* Preserve ASCII separators and spaces, but drop unmapped non-ASCII.
  * Dropping a separator such as NBSP can join S + CH into SCH. */
-static void dmet_fold(const char *src, size_t len, dmet_buf *out)
+static int dmet_fold(const char *src, size_t len, dmet_buf *out)
 {
 	size_t i = 0;
+
+	/* A short ASCII prefix fits without growing the buffer. Classify an
+	 * entirely ASCII name here; otherwise fold the suffix as usual and
+	 * classify the complete folded text. */
+	if (len <= out->size - out->len) {
+		char *dst = out->v + out->len;
+		int slavo = 0;
+		char prev = 0;
+		for (; i < len; i++) {
+			unsigned char c = (unsigned char) src[i];
+			if (c >= 0x80) break;
+			char u = (c >= 'a' && c <= 'z') ? (char) (c - 'a' + 'A') : (char) c;
+			dst[i] = u;
+			slavo |= u == 'W' || u == 'K' || (u == 'Z' && prev == 'C');
+			prev = u;
+		}
+		out->len += i;
+		if (i == len) return slavo;
+	}
 
 	while (i < len) {
 		int clen;
@@ -178,6 +197,19 @@ static void dmet_fold(const char *src, size_t len, dmet_buf *out)
 			}
 		}
 	}
+	return -1; /* Classify the complete folded result on the general path. */
+}
+
+/* Classify complete folded text when the short ASCII path could not. */
+static int dmet_is_slavo(const char *folded, size_t len)
+{
+	if (memchr(folded, 'W', len) || memchr(folded, 'K', len)) {
+		return 1;
+	}
+	for (size_t i = 1; i < len; i++) {
+		if (folded[i - 1] == 'C' && folded[i] == 'Z') return 1;
+	}
+	return 0;
 }
 
 /* Core encoder. `buf` is borrowed from the caller and contains folded ASCII
@@ -186,10 +218,9 @@ static void dmet_fold(const char *src, size_t len, dmet_buf *out)
  * have reached that length (still post-truncate multi-char emissions that
  * overshoot). max_length <= 0 means unlimited (full codes). */
 static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf *secondary,
-	zend_long max_length)
+	zend_long max_length, int slavo)
 {
-	int total, start, end, pos, slavo;
-	const char *folded = buf + DMET_PREPAD;
+	int total, start, end, pos;
 	const char *pc, *sc;
 	int adv;
 	size_t cap = (max_length > 0) ? (size_t) max_length : 0;
@@ -218,15 +249,8 @@ static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf
 		return;
 	}
 
-	slavo = (memchr(folded, 'W', len) != NULL) || (memchr(folded, 'K', len) != NULL);
-	if (!slavo) {
-		size_t i;
-		for (i = 1; i < len; i++) {
-			if (folded[i - 1] == 'C' && folded[i] == 'Z') {
-				slavo = 1;
-				break;
-			}
-		}
+	if (slavo < 0) {
+		slavo = dmet_is_slavo(buf + DMET_PREPAD, len);
 	}
 
 #define B(i)       dmet_at(buf, total, (i))
@@ -776,7 +800,7 @@ static int dmet_codes(const char *in, size_t len, uint32_t arg_num, dmet_buf *pr
 	/* Fold directly into the padded buffer consumed by the encoder. */
 	dmet_buf_init(&folded);
 	dmet_buf_putl(&folded, "--", DMET_PREPAD);
-	dmet_fold(in, len, &folded);
+	int slavo = dmet_fold(in, len, &folded);
 	folded_len = folded.len - DMET_PREPAD;
 	if (folded_len > (size_t) DMET_MAX_FOLDED_INPUT) {
 		dmet_buf_free(&folded);
@@ -785,7 +809,7 @@ static int dmet_codes(const char *in, size_t len, uint32_t arg_num, dmet_buf *pr
 	}
 	if (folded_len > 0) {
 		dmet_buf_putl(&folded, "--------", DMET_POSTPAD);
-		dmet_encode(folded.v, folded_len, primary, secondary, max_length);
+		dmet_encode(folded.v, folded_len, primary, secondary, max_length, slavo);
 	}
 	dmet_buf_free(&folded);
 	return SUCCESS;
