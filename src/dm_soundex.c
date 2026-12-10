@@ -412,7 +412,28 @@ static void dms_cleanup(const char *s, size_t len, dms_buf *out)
 
 	while (i < len) {
 		int cl;
-		uint32_t cp = ph_u8_next(s + i, len - i, &cl);
+		uint32_t cp;
+		unsigned char b = (unsigned char) s[i];
+
+		/* ASCII fast path: same whitespace set and lowercasing as below. */
+		if (b < 0x80) {
+			i++;
+			if ((b >= 0x09 && b <= 0x0D) || (b >= 0x1C && b <= 0x20)) {
+				continue;
+			}
+			if (b >= 'A' && b <= 'Z') {
+				b += 'a' - 'A';
+			}
+			if (out->len == out->cap) {
+				char ch = (char) b;
+				dms_buf_append(out, &ch, 1);
+			} else {
+				out->p[out->len++] = (char) b;
+			}
+			continue;
+		}
+
+		cp = ph_u8_next(s + i, len - i, &cl);
 		i += cl;
 
 		if (dms_is_ws(cp)) {
