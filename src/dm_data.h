@@ -39,7 +39,7 @@
 
 #include <stddef.h>
 
-/* DM Soundex replacement-field caps (dms_encode alts[][]). */
+/* DM Soundex replacement-field caps (dms_field alts[][]). */
 #define DMS_CAP_CODE_ALTS     8
 #define DMS_CAP_CODE_LEN      3
 /* DM Soundex folding comparison window (dms_cleanup tmp[]). */
