@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dm_soundex()` cleans ASCII bytes inline: 18 mixed surnames encode in 218 ns
   instead of 260 ns per call (median of 31 runs, PHP 8.3, x86-64 Intel Xeon
   @ 2.30GHz); `dm_soundex_match()` drops from 409 to 356 ns. Codes unchanged.
+- Double Metaphone folds and classifies short ASCII names in one pass.
+  With the default code length, `double_metaphone_match()` took 102.64 ns
+  instead of 116.96 ns per call for 30 ASCII surname pairs on Linux x86-64
+  (AMD EPYC 9V74, PHP 8.4.28). Codes and match results are unchanged.
 
 ## [0.5.0] - 2026-11-20
 
