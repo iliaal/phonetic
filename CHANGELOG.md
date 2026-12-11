@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `nysiis()` and `nysiis_match()` avoid copying replacement letters and
+  checking the lookahead bounds in each transcode window. Comparing 180
+  surname pairs took 19.88 µs instead of 22.42 µs on Linux x86-64
+  (PHP 8.4.28); keys and match results are unchanged.
 - `match_rating()` and `match_rating_compare()` do less work checking the
   first code point and clean ASCII name bytes with one lookup per byte that
   reaches the encoder. On mixed surnames, encoding drops from 51.8 to 36.1 ns
