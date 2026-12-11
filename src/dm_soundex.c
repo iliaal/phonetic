@@ -268,8 +268,66 @@ static void dms_process(dms_branch *br, const char *rep, int replen, int force)
  * rescanning all rules and measuring patterns for each input character. */
 static int *g_dms_plen;        /* [dm_rules_count] strlen(pattern) */
 static int *g_dms_order;       /* [dm_rules_count] rule indices grouped by first byte */
+static uint64_t *g_dms_pword; /* [dm_rules_count] pattern bytes, zero-padded, in order[] position */
+static uint64_t *g_dms_pmask; /* [dm_rules_count] 0xFF over the pattern's bytes, in order[] position */
 static int  g_dms_off[256];
 static int  g_dms_cnt[256];
+
+/* A rule code column split on '|' into zero-padded rows, so a replacement's
+ * lastrep compares as one word. */
+typedef struct {
+	char alts[DMS_CAP_CODE_ALTS][sizeof(((dms_branch *) 0)->lastrep)];
+	int  altlen[DMS_CAP_CODE_ALTS];
+	int  nalts;
+} dms_field;
+
+/* [dm_rules_count * 3]: each rule's at_start, before_vowel and default code
+ * columns, parsed once at MINIT. */
+static dms_field *g_dms_fields;
+
+/* The generator enforces both caps; exceeding either means corrupt rule data. */
+static void dms_parse_field(const char *p, dms_field *f)
+{
+	int wl = 0;
+
+	memset(f, 0, sizeof *f);
+	for (;;) {
+		if (*p == '|' || *p == '\0') {
+			f->altlen[f->nalts] = wl;
+			f->nalts++;
+			if (*p == '\0') {
+				break;
+			}
+			if (f->nalts >= DMS_CAP_CODE_ALTS) {
+				zend_error_noreturn(E_CORE_ERROR,
+					"phonetic: DM rule code field exceeds %d alternatives",
+					DMS_CAP_CODE_ALTS);
+			}
+			wl = 0;
+			p++;
+		} else {
+			if (wl >= DMS_CAP_CODE_LEN) {
+				zend_error_noreturn(E_CORE_ERROR,
+					"phonetic: DM rule code alternative exceeds %d chars",
+					DMS_CAP_CODE_LEN);
+			}
+			f->alts[f->nalts][wl++] = *p;
+			p++;
+		}
+	}
+}
+
+static void dms_init_fields(void)
+{
+	size_t r;
+
+	g_dms_fields = pemalloc(dm_rules_count * 3 * sizeof(dms_field), 1);
+	for (r = 0; r < dm_rules_count; r++) {
+		dms_parse_field(dm_rules[r].at_start, &g_dms_fields[r * 3]);
+		dms_parse_field(dm_rules[r].before_vowel, &g_dms_fields[r * 3 + 1]);
+		dms_parse_field(dm_rules[r].default_code, &g_dms_fields[r * 3 + 2]);
+	}
+}
 
 typedef struct {
 	uint32_t cp;
@@ -329,6 +387,7 @@ void dms_minit(void)
 	int fillpos[256];
 
 	dms_init_folds();
+	dms_init_fields();
 	g_dms_plen   = pemalloc(dm_rules_count * sizeof(int), 1);
 	g_dms_order  = pemalloc(dm_rules_count * sizeof(int), 1);
 
@@ -368,17 +427,39 @@ void dms_minit(void)
 			g_dms_order[j] = rr;
 		}
 	}
+
+	/* One masked word compare per rule. Patterns hold no NUL byte, so the
+	 * zero padding after the cleaned input also rejects overlong patterns. */
+	g_dms_pword = pemalloc(dm_rules_count * sizeof(uint64_t), 1);
+	g_dms_pmask = pemalloc(dm_rules_count * sizeof(uint64_t), 1);
+	for (pos = 0; pos < g_dms_off[255] + g_dms_cnt[255]; pos++) {
+		unsigned char pw[sizeof(uint64_t)] = {0}, pm[sizeof(uint64_t)] = {0};
+		int rr = g_dms_order[pos], pb = g_dms_plen[rr];
+
+		if (pb > (int) sizeof(uint64_t)) {
+			zend_error_noreturn(E_CORE_ERROR,
+				"phonetic: DM rule pattern exceeds %d bytes", (int) sizeof(uint64_t));
+		}
+		memcpy(pw, dm_rules[rr].pattern, (size_t) pb);
+		memset(pm, 0xFF, (size_t) pb);
+		memcpy(&g_dms_pword[pos], pw, sizeof pw);
+		memcpy(&g_dms_pmask[pos], pm, sizeof pm);
+	}
 }
 
 void dms_mshutdown(void)
 {
 	if (g_dms_plen)   { pefree(g_dms_plen, 1);   g_dms_plen = NULL; }
 	if (g_dms_order)  { pefree(g_dms_order, 1);  g_dms_order = NULL; }
+	if (g_dms_pword)  { pefree(g_dms_pword, 1);  g_dms_pword = NULL; }
+	if (g_dms_pmask)  { pefree(g_dms_pmask, 1);  g_dms_pmask = NULL; }
+	if (g_dms_fields) { pefree(g_dms_fields, 1); g_dms_fields = NULL; }
 }
 
 /* Cleaned-input buffer: starts on the caller's stack and moves to the heap
  * only when a long input outgrows it. */
 #define DMS_CLEAN_INLINE 256
+#define DMS_CLEAN_PAD    sizeof(uint64_t)
 
 typedef struct {
 	char  *p;
@@ -389,7 +470,7 @@ typedef struct {
 
 static void dms_buf_append(dms_buf *b, const char *s, size_t n)
 {
-	/* Appends are at most 4 bytes and cap starts at 256, so one doubling fits. */
+	/* Appends are at most DMS_CLEAN_PAD bytes and cap starts at 256, so one doubling fits. */
 	if (n > b->cap - b->len) {
 		size_t cap = b->cap * 2;
 		if (b->p == b->inl) {
@@ -474,7 +555,7 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 	dms_set *cur = &setA, *next = &setB;
 	dms_branch init;
 	uint32_t last_char = 0;
-	const char *transition[2] = {NULL, NULL};
+	const dms_field *transition[2] = {NULL, NULL};
 	int transition_force[2] = {0, 0};
 	int generation = 0;
 	unsigned work = 0;
@@ -490,43 +571,34 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 	while (index < buflen) {
 		int cplen;
 		uint32_t cp = ph_u8_next(buf + index, buflen - index, &cplen);
-		const dm_rule *best = NULL;
+		int best = -1;
 		int best_bytes = 0;
-		const char *field;
+		const dms_field *field;
 		int at_start;
 		int force;
 
-		/* Choose the longest matching pattern within this first-byte bucket. */
+		/* Choose the longest matching pattern within this first-byte bucket.
+		 * buf has DMS_CLEAN_PAD zero bytes after buflen (see dms_codes). */
 		{
 			unsigned char fb = (unsigned char) buf[index];
-			int off = g_dms_off[fb], cnt = g_dms_cnt[fb], t;
-			for (t = 0; t < cnt; t++) {
-				int rr = g_dms_order[off + t];
-				int pb = g_dms_plen[rr];
-				if ((size_t) index + (size_t) pb > buflen) {
+			int off = g_dms_off[fb], end = off + g_dms_cnt[fb], t;
+			uint64_t w;
+
+			memcpy(&w, buf + index, sizeof w);
+			for (t = off; t < end; t++) {
+				if ((w & g_dms_pmask[t]) != g_dms_pword[t]) {
 					continue;
-				}
-				{
-					/* The bucket already matched byte 0. */
-					const char *pat = dm_rules[rr].pattern;
-					int k = 1;
-					while (k < pb && buf[index + k] == pat[k]) {
-						k++;
-					}
-					if (k < pb) {
-						continue;
-					}
 				}
 				/* Matching UTF-8 patterns are prefixes of the same input, so
 				 * byte length has the same ordering as code-point length.
 				 * The bucket is longest-first, with ties in source order. */
-				best = &dm_rules[rr];
-				best_bytes = pb;
+				best = g_dms_order[t];
+				best_bytes = g_dms_plen[best];
 				break;
 			}
 		}
 
-		if (best == NULL) {
+		if (best < 0) {
 			index += cplen;
 			continue;
 		}
@@ -534,11 +606,11 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 
 		at_start = (last_char == 0);
 		if (at_start) {
-			field = best->at_start;
+			field = &g_dms_fields[(size_t) best * 3];
 		} else {
 			size_t na = index + (size_t) best_bytes;
 			char nx = (na < buflen) ? buf[na] : '\0';
-			field = dms_is_vowel(nx) ? best->before_vowel : best->default_code;
+			field = &g_dms_fields[(size_t) best * 3 + (dms_is_vowel(nx) ? 1 : 2)];
 		}
 
 		force = (last_char == 'm' && cp == 'n') || (last_char == 'n' && cp == 'm');
@@ -548,42 +620,7 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 		if (transition[generation] != field || transition_force[generation] != force) {
 			int previous_n = next->n;
 			int unchanged = 1;
-			/* Zero-padded rows, so lastrep compares as one word. */
-			char alts[DMS_CAP_CODE_ALTS][sizeof(((dms_branch *) 0)->lastrep)] = {{0}};
-			int altlen[DMS_CAP_CODE_ALTS];
-			int nalts = 0;
-
-			/* Cached transitions do not consume alternatives: parse only when
-			 * applying replacements to a new generation. The generator enforces
-			 * both caps; exceeding either means corrupt rule data. */
-			{
-				const char *p = field;
-				int wl = 0;
-				for (;;) {
-					if (*p == '|' || *p == '\0') {
-						altlen[nalts] = wl;
-						nalts++;
-						if (*p == '\0') {
-							break;
-						}
-						if (nalts >= DMS_CAP_CODE_ALTS) {
-							zend_error_noreturn(E_CORE_ERROR,
-								"phonetic: DM rule code field exceeds %d alternatives",
-								DMS_CAP_CODE_ALTS);
-						}
-						wl = 0;
-						p++;
-					} else {
-						if (wl >= DMS_CAP_CODE_LEN) {
-							zend_error_noreturn(E_CORE_ERROR,
-								"phonetic: DM rule code alternative exceeds %d chars",
-								DMS_CAP_CODE_LEN);
-						}
-						alts[nalts][wl++] = *p;
-						p++;
-					}
-				}
-			}
+			const int nalts = field->nalts;
 
 			dms_set_reset(next);
 			for (i = 0; i < cur->n && next->n < DMS_MAX_BRANCHES; i++) {
@@ -596,7 +633,7 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 						goto done;
 					}
 					work++;
-					dms_process(&nb, alts[ai], altlen[ai], force);
+					dms_process(&nb, field->alts[ai], field->altlen[ai], force);
 					if (dms_set_find(next, nb.code) >= 0) {
 						continue;
 					}
@@ -671,6 +708,12 @@ static int dms_codes(zend_string *input, dms_set *out)
 	cleaned.len = 0;
 	cleaned.cap = sizeof cleaned.inl;
 	dms_cleanup(ZSTR_VAL(input), ZSTR_LEN(input), &cleaned);
+	/* Zero padding lets dms_encode read a full pattern word at any index. */
+	{
+		static const char pad[DMS_CLEAN_PAD] = {0};
+		dms_buf_append(&cleaned, pad, DMS_CLEAN_PAD);
+		cleaned.len -= DMS_CLEAN_PAD;
+	}
 	coded = dms_encode(cleaned.p, cleaned.len, out);
 	if (cleaned.p != cleaned.inl) {
 		efree(cleaned.p);

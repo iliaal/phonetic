@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With the default code length, `double_metaphone_match()` took 102.64 ns
   instead of 116.96 ns per call for 30 ASCII surname pairs on Linux x86-64
   (AMD EPYC 9V74, PHP 8.4.28). Codes and match results are unchanged.
+- `dm_soundex()` tests each rule with one masked word compare and parses rule
+  codes once at startup: 105 surnames encode in 233 ns instead of 275 ns per call, and
+  `dm_soundex_match()` in 399 ns instead of 468 ns (median of 31 runs, PHP 8.3, x86-64 Intel Xeon @ 2.10GHz).
 
 ## [0.5.0] - 2026-11-20
 
