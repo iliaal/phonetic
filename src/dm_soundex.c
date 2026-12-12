@@ -281,9 +281,11 @@ typedef struct {
 	int  nalts;
 } dms_field;
 
-/* [dm_rules_count * 3]: each rule's at_start, before_vowel and default code
- * columns, parsed once at MINIT. */
+/* Code columns parsed once at MINIT. g_dms_field_of[rule * 3 + k] (k: at_start,
+ * before_vowel, default) points at g_dms_fields, where columns with the same
+ * text share one entry: dms_encode keys its transition cache on that pointer. */
 static dms_field *g_dms_fields;
+static const dms_field **g_dms_field_of;
 
 /* The generator enforces both caps; exceeding either means corrupt rule data. */
 static void dms_parse_field(const char *p, dms_field *f)
@@ -317,15 +319,39 @@ static void dms_parse_field(const char *p, dms_field *f)
 	}
 }
 
+static const char *dms_field_text(size_t i)
+{
+	const dm_rule *rule = &dm_rules[i / 3];
+
+	switch (i % 3) {
+		case 0:  return rule->at_start;
+		case 1:  return rule->before_vowel;
+		default: return rule->default_code;
+	}
+}
+
 static void dms_init_fields(void)
 {
-	size_t r;
+	size_t i, j, n = dm_rules_count * 3, nuniq = 0;
 
-	g_dms_fields = pemalloc(dm_rules_count * 3 * sizeof(dms_field), 1);
-	for (r = 0; r < dm_rules_count; r++) {
-		dms_parse_field(dm_rules[r].at_start, &g_dms_fields[r * 3]);
-		dms_parse_field(dm_rules[r].before_vowel, &g_dms_fields[r * 3 + 1]);
-		dms_parse_field(dm_rules[r].default_code, &g_dms_fields[r * 3 + 2]);
+	g_dms_fields   = pemalloc(n * sizeof(dms_field), 1);
+	g_dms_field_of = pemalloc(n * sizeof(dms_field *), 1);
+	for (i = 0; i < n; i++) {
+		const char *text = dms_field_text(i);
+
+		/* Equal text means equal replacements, so a transition cached for
+		 * one rule's column also holds for any other rule with that text. */
+		for (j = 0; j < i; j++) {
+			if (strcmp(dms_field_text(j), text) == 0) {
+				break;
+			}
+		}
+		if (j < i) {
+			g_dms_field_of[i] = g_dms_field_of[j];
+		} else {
+			dms_parse_field(text, &g_dms_fields[nuniq]);
+			g_dms_field_of[i] = &g_dms_fields[nuniq++];
+		}
 	}
 }
 
@@ -454,6 +480,7 @@ void dms_mshutdown(void)
 	if (g_dms_pword)  { pefree(g_dms_pword, 1);  g_dms_pword = NULL; }
 	if (g_dms_pmask)  { pefree(g_dms_pmask, 1);  g_dms_pmask = NULL; }
 	if (g_dms_fields) { pefree(g_dms_fields, 1); g_dms_fields = NULL; }
+	if (g_dms_field_of) { pefree(g_dms_field_of, 1); g_dms_field_of = NULL; }
 }
 
 /* Cleaned-input buffer: starts on the caller's stack and moves to the heap
@@ -606,17 +633,18 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 
 		at_start = (last_char == 0);
 		if (at_start) {
-			field = &g_dms_fields[(size_t) best * 3];
+			field = g_dms_field_of[(size_t) best * 3];
 		} else {
 			size_t na = index + (size_t) best_bytes;
 			char nx = (na < buflen) ? buf[na] : '\0';
-			field = &g_dms_fields[(size_t) best * 3 + (dms_is_vowel(nx) ? 1 : 2)];
+			field = g_dms_field_of[(size_t) best * 3 + (dms_is_vowel(nx) ? 1 : 2)];
 		}
 
 		force = (last_char == 'm' && cp == 'n') || (last_char == 'n' && cp == 'm');
 
 		/* A cached transition is valid only while both generations retain
-		 * their codes, insertion order, and replacement-suppression state. */
+		 * their codes, insertion order, and replacement-suppression state.
+		 * field is interned by text, so rules with equal columns share it. */
 		if (transition[generation] != field || transition_force[generation] != force) {
 			int previous_n = next->n;
 			int unchanged = 1;
