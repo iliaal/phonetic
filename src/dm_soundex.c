@@ -480,7 +480,8 @@ void dms_mshutdown(void)
 	if (g_dms_pword)  { pefree(g_dms_pword, 1);  g_dms_pword = NULL; }
 	if (g_dms_pmask)  { pefree(g_dms_pmask, 1);  g_dms_pmask = NULL; }
 	if (g_dms_fields) { pefree(g_dms_fields, 1); g_dms_fields = NULL; }
-	if (g_dms_field_of) { pefree(g_dms_field_of, 1); g_dms_field_of = NULL; }
+	/* Cast drops const from the pointed-to entries only; MSVC warns (C4090) otherwise. */
+	if (g_dms_field_of) { pefree((void *) g_dms_field_of, 1); g_dms_field_of = NULL; }
 }
 
 /* Cleaned-input buffer: starts on the caller's stack and moves to the heap
