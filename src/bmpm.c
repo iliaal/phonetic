@@ -365,6 +365,39 @@ static int bm_decode_buf_or_fail(const char *s, uint32_t *buf, int cap, const ch
 	return n;
 }
 
+/* Per-rule MINIT tables (context code points, regex atoms, phoneme
+ * alternatives) are carved from a few large chunks instead of one malloc
+ * each; MSHUTDOWN frees the chunk list. A request never exceeds a chunk:
+ * see bm_minit_requests_fit below. */
+typedef struct bm_chunk {
+	struct bm_chunk *next;
+	size_t           used;
+	size_t           size;
+} bm_chunk;
+
+#define BM_CHUNK_HDR  ZEND_MM_ALIGNED_SIZE(sizeof(bm_chunk))
+#define BM_CHUNK_SIZE ((size_t) 64 * 1024)
+
+static bm_chunk *g_minit_chunks;
+
+static void *bm_minit_alloc(size_t n)
+{
+	bm_chunk *c = g_minit_chunks;
+	void *p;
+
+	n = ZEND_MM_ALIGNED_SIZE(n);
+	if (c == NULL || c->size - c->used < n) {
+		c = pemalloc(BM_CHUNK_HDR + BM_CHUNK_SIZE, 1);
+		c->next = g_minit_chunks;
+		c->used = 0;
+		c->size = BM_CHUNK_SIZE;
+		g_minit_chunks = c;
+	}
+	p = (char *) c + BM_CHUNK_HDR + c->used;
+	c->used += n;
+	return p;
+}
+
 /* A rule context compiled at MINIT into the matcher Commons Codec's
  * pattern() dispatch selects for it, including literal '.' handling. */
 typedef enum {
@@ -379,12 +412,12 @@ typedef enum {
 } ctx_kind;
 
 typedef struct {
-	uint32_t       *R;      /* owned; content, cls and atoms point into it */
+	uint32_t       *R;      /* MINIT chunk; content, cls and atoms point into it */
 	ctx_kind        kind;
 	const uint32_t *s;      /* literal content or class members */
 	int             sn;
 	int             should; /* class membership result that matches */
-	atom_t         *atoms;  /* CTX_REGEX only, owned */
+	atom_t         *atoms;  /* CTX_REGEX only, MINIT chunk */
 	int             na, as, ae;
 } ctx_t;
 
@@ -394,7 +427,7 @@ static void bm_build_ctx(const char *raw, int side, ctx_t *ctx)
 	uint32_t rb[BMPM_CAP_CONTEXT_CPS];
 	int rn = bm_decode_buf_or_fail(raw, rb, BMPM_CAP_CONTEXT_CPS, "rule context");
 	int Rn = 0, i, sw, ew, cn, boxes = 0;
-	uint32_t *R = pemalloc((size_t) (rn + 1) * sizeof(uint32_t), 1);
+	uint32_t *R = bm_minit_alloc((size_t) (rn + 1) * sizeof(uint32_t));
 	const uint32_t *content;
 
 	if (side == 1) {
@@ -438,7 +471,7 @@ static void bm_build_ctx(const char *raw, int side, ctx_t *ctx)
 		atom_t tmp[BMPM_CAP_CONTEXT_CPS];
 		ctx->kind = CTX_REGEX;
 		ctx->na = bm_parse_regex(R, Rn, tmp, BMPM_CAP_CONTEXT_CPS, &ctx->as, &ctx->ae);
-		ctx->atoms = pemalloc((ctx->na ? (size_t) ctx->na : 1) * sizeof(atom_t), 1);
+		ctx->atoms = bm_minit_alloc((ctx->na ? (size_t) ctx->na : 1) * sizeof(atom_t));
 		if (ctx->na) memcpy(ctx->atoms, tmp, (size_t) ctx->na * sizeof(atom_t));
 	}
 }
@@ -1640,6 +1673,16 @@ PHP_FUNCTION(bmpm_match)
 	RETURN_BOOL(matched);
 }
 
+/* Compile-time bound for every bm_minit_alloc() request: context code points
+ * and atoms, phoneme alternatives, and language-rule code points and atoms. */
+#define BM_FITS_CHUNK(n) (ZEND_MM_ALIGNED_SIZE(n) <= BM_CHUNK_SIZE)
+typedef char bm_minit_requests_fit[
+	(BM_FITS_CHUNK((BMPM_CAP_CONTEXT_CPS + 1) * sizeof(uint32_t))
+	&& BM_FITS_CHUNK(BMPM_CAP_CONTEXT_CPS * sizeof(atom_t))
+	&& BM_FITS_CHUNK((BMPM_CAP_PHONEME_ALTS + 1) * sizeof(alt_t))
+	&& BM_FITS_CHUNK(BMPM_CAP_GUESS_CPS * sizeof(uint32_t))
+	&& BM_FITS_CHUNK(BMPM_CAP_GUESS_CPS * sizeof(atom_t))) ? 1 : -1];
+
 static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 {
 	size_t i;
@@ -1654,7 +1697,6 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 
 	if (rs->rules == NULL || rs->count == 0) return;
 
-	/* pecalloc so a mid-MINIT abort leaves freeable pointers NULL for MSHUTDOWN. */
 	ix->decoded = pecalloc(rs->count, sizeof(rule_decoded), 1);
 	for (i = 0; i < rs->count; i++) {
 		uint32_t b[BMPM_CAP_PATTERN_CPS];
@@ -1674,7 +1716,7 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 		/* pre-parse the phoneme column (alt texts point into the static rule
 		 * data), so pb_apply never re-parses it at match time */
 		na = bm_parse_phoneme_expr(rs->rules[i].phoneme, rs->name_type, tmp_alts, BMPM_CAP_PHONEME_ALTS + 1);
-		ix->decoded[i].alts = pemalloc((na ? (size_t) na : 1) * sizeof(alt_t), 1);
+		ix->decoded[i].alts = bm_minit_alloc((na ? (size_t) na : 1) * sizeof(alt_t));
 		if (na) memcpy(ix->decoded[i].alts, tmp_alts, (size_t) na * sizeof(alt_t));
 		ix->decoded[i].nalts = na;
 	}
@@ -1719,7 +1761,6 @@ static void bm_build_lang_index(const bmpm_lang_set *S, int nt, langset_index *l
 {
 	size_t r;
 	li->count = S->count;
-	/* Zero so a mid-loop abort leaves freeable fields NULL for MSHUTDOWN. */
 	li->rules = pecalloc(S->count ? S->count : 1, sizeof(lang_parsed), 1);
 	for (r = 0; r < S->count; r++) {
 		lang_parsed *lp = &li->rules[r];
@@ -1727,11 +1768,11 @@ static void bm_build_lang_index(const bmpm_lang_set *S, int nt, langset_index *l
 		atom_t tmp[BMPM_CAP_GUESS_CPS];
 		int dn = bm_decode_buf_or_fail(S->rules[r].pattern, buf, BMPM_CAP_GUESS_CPS, "language pattern");
 		int as, ae, na;
-		lp->R = pemalloc((dn ? (size_t) dn : 1) * sizeof(uint32_t), 1);
+		lp->R = bm_minit_alloc((dn ? (size_t) dn : 1) * sizeof(uint32_t));
 		if (dn) memcpy(lp->R, buf, (size_t) dn * sizeof(uint32_t));
 		na = bm_parse_regex(lp->R, dn, tmp, BMPM_CAP_GUESS_CPS, &as, &ae);
 		lp->as = as; lp->ae = ae; lp->na = na;
-		lp->atoms = pemalloc((na ? (size_t) na : 1) * sizeof(atom_t), 1);
+		lp->atoms = bm_minit_alloc((na ? (size_t) na : 1) * sizeof(atom_t));
 		if (na) memcpy(lp->atoms, tmp, (size_t) na * sizeof(atom_t));
 		lp->mask = bm_parse_lang_list(nt, S->rules[r].languages);
 		lp->accept = S->rules[r].accept;
@@ -1779,21 +1820,11 @@ void bmpm_minit(void)
 
 void bmpm_mshutdown(void)
 {
-	size_t i, r;
+	size_t i;
 	if (g_rs_index) {
 		for (i = 0; i < bmpm_rulesets_count; i++) {
 			ruleset_index *ix = &g_rs_index[i];
-			if (ix->decoded) {
-				size_t d;
-				for (d = 0; d < ix->count; d++) {
-					if (ix->decoded[d].lctx.R) pefree(ix->decoded[d].lctx.R, 1);
-					if (ix->decoded[d].lctx.atoms) pefree(ix->decoded[d].lctx.atoms, 1);
-					if (ix->decoded[d].rctx.R) pefree(ix->decoded[d].rctx.R, 1);
-					if (ix->decoded[d].rctx.atoms) pefree(ix->decoded[d].rctx.atoms, 1);
-					if (ix->decoded[d].alts) pefree(ix->decoded[d].alts, 1);
-				}
-				pefree(ix->decoded, 1);
-			}
+			if (ix->decoded) pefree(ix->decoded, 1);
 			if (ix->arena) pefree(ix->arena, 1);
 			if (ix->order) pefree(ix->order, 1);
 			if (ix->bk_cp) pefree(ix->bk_cp, 1);
@@ -1806,13 +1837,14 @@ void bmpm_mshutdown(void)
 	if (g_lang_index) {
 		for (i = 0; i < bmpm_lang_sets_count; i++) {
 			langset_index *li = &g_lang_index[i];
-			for (r = 0; r < li->count; r++) {
-				if (li->rules[r].R) pefree(li->rules[r].R, 1);
-				if (li->rules[r].atoms) pefree(li->rules[r].atoms, 1);
-			}
 			if (li->rules) pefree(li->rules, 1);
 		}
 		pefree(g_lang_index, 1);
 		g_lang_index = NULL;
+	}
+	while (g_minit_chunks) {
+		bm_chunk *next = g_minit_chunks->next;
+		pefree(g_minit_chunks, 1);
+		g_minit_chunks = next;
 	}
 }

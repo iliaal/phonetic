@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Loading the extension carves BMPM's per-rule tables from 64 KiB chunks, not
+  about 14,700 separate allocations: `php -n -r ''` starts in 7.33 ms instead of
+  7.80 ms (median of 3,000 runs, PHP 8.3.6, Linux x86-64, Intel Xeon @ 2.30GHz).
 - `nysiis()` and `nysiis_match()` avoid copying replacement letters and
   checking the lookahead bounds in each transcode window. Comparing 180
   surname pairs took 19.88 µs instead of 22.42 µs on Linux x86-64
