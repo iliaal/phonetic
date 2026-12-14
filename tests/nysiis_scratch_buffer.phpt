@@ -43,6 +43,29 @@ foreach ($cases as [$input, $full]) {
         }
     }
 }
+// A shared prefix is only equal when the actual key lengths also match.
+foreach ([0, 125, 126] as $padding) {
+    $short = 'BC' . str_repeat('-', $padding);
+    $long = 'BCB' . str_repeat('-', $padding);
+    if (!nysiis_match($short, $long, 2) || !nysiis_match($long, $short, 2)
+            || nysiis_match($short, $long, 0) || nysiis_match($long, $short, 0)) {
+        echo "prefix mismatch at padding $padding\n";
+    }
+}
+// Check that case folding accepts only ASCII letters, including bytes
+// whose low seven bits look like a letter.
+for ($byte = 0; $byte <= 255; $byte++) {
+    $letter = chr($byte);
+    $isAsciiLetter = ($byte >= 0x41 && $byte <= 0x5a) || ($byte >= 0x61 && $byte <= 0x7a);
+    $expected = $isAsciiLetter ? strtoupper($letter) : '';
+    if ($expected === 'K') {
+        $expected = 'C';
+    }
+    if (nysiis($letter) !== $expected
+            || (!$isAsciiLetter && !nysiis_match('B' . $letter . 'C', 'BC', 0))) {
+        echo "cleaning mismatch at byte $byte\n";
+    }
+}
 echo "ok\n";
 ?>
 --EXPECT--
