@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `nysiis_match()` compares keys in stack buffers when both operands are at
+  most 127 bytes. NYSIIS also folds ASCII with one range check. Comparing 30 adjacent surname pairs at the default key length
+  took 72.08 ns instead of 92.91 ns per pair (PHP 8.4.28, AMD EPYC 9V74
+  Linux x86-64). Match results are unchanged.
 - Loading the extension carves BMPM's per-rule tables from 64 KiB chunks, not
   about 14,700 separate allocations: `php -n -r ''` starts in 7.33 ms instead of
   7.80 ms (median of 3,000 runs, PHP 8.3.6, Linux x86-64, Intel Xeon @ 2.30GHz).

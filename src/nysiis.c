@@ -31,11 +31,9 @@ static size_t ny_clean(const char *src, size_t len, char *out)
 {
 	size_t i, n = 0;
 	for (i = 0; i < len; i++) {
-		unsigned char c = (unsigned char) src[i];
-		if (c >= 'a' && c <= 'z') {
+		unsigned int c = (unsigned char) src[i] | 0x20u;
+		if (c - 'a' <= 'z' - 'a') {
 			out[n++] = (char) (c - ('a' - 'A'));
-		} else if (c >= 'A' && c <= 'Z') {
-			out[n++] = (char) c;
 		}
 	}
 	return n;
@@ -76,23 +74,23 @@ static zend_always_inline char ny_transcode(char prev, char curr, char next, cha
 	return curr;
 }
 
-static zend_string *ny_encode(const char *src, size_t srclen, zend_long max_length)
+#define NY_LOCAL_CAP 129
+
+/* Most names fit on the stack; reserve space for two lookahead bytes. */
+static zend_always_inline char *ny_buffer(size_t len, char local[NY_LOCAL_CAP])
 {
-	char local[129];
-	char *s;
+	return len <= NY_LOCAL_CAP - 2 ? local : emalloc(len + 2);
+}
+
+static size_t ny_encode(const char *src, size_t srclen, zend_long max_length, char *s)
+{
 	char *key;
-	zend_string *ret;
 	size_t n, klen, i;
 	zend_ulong stop_length = max_length > 0 ? (zend_ulong) max_length + 3 : (zend_ulong) -1;
 
-	/* Most names fit on the stack; keep the heap fallback for long input. */
-	s = srclen <= sizeof(local) - 2 ? local : emalloc(srclen + 2);
 	n = ny_clean(src, srclen, s);
 	if (n == 0) {
-		if (s != local) {
-			efree(s);
-		}
-		return ZSTR_EMPTY_ALLOC();
+		return 0;
 	}
 
 	/* Prefix substitutions are mutually exclusive and preserve length. */
@@ -168,19 +166,43 @@ static zend_string *ny_encode(const char *src, size_t srclen, zend_long max_leng
 	if (max_length > 0 && klen > (size_t) max_length) {
 		klen = (size_t) max_length;
 	}
-	ret = klen > 0 ? zend_string_init(key, klen, 0) : ZSTR_EMPTY_ALLOC();
+	return klen;
+}
 
-	if (s != local) {
-		efree(s);
+static zend_string *ny_encode_string(zend_string *input, zend_long max_length)
+{
+	char local[NY_LOCAL_CAP];
+	char *key = ny_buffer(ZSTR_LEN(input), local);
+	size_t len = ny_encode(ZSTR_VAL(input), ZSTR_LEN(input), max_length, key);
+	zend_string *out = len != 0 ? zend_string_init(key, len, 0) : ZSTR_EMPTY_ALLOC();
+	if (key != local) {
+		efree(key);
 	}
-	return ret;
+	return out;
+}
+
+static zend_never_inline zend_bool ny_match_long(zend_string *a, zend_string *b, zend_long max_length)
+{
+	zend_string *ka = ny_encode_string(a, max_length);
+	zend_bool matched = 0;
+
+	if (ZSTR_LEN(ka) != 0) {
+		if (zend_string_equals(a, b)) {
+			matched = 1;
+		} else {
+			zend_string *kb = ny_encode_string(b, max_length);
+			matched = zend_string_equals(ka, kb);
+			zend_string_release(kb);
+		}
+	}
+	zend_string_release(ka);
+	return matched;
 }
 
 PHP_FUNCTION(nysiis)
 {
 	zend_string *input;
 	zend_long max_length = 6;
-	zend_string *out;
 
 	ZEND_PARSE_PARAMETERS_START(1, 2)
 		Z_PARAM_STR(input)
@@ -188,16 +210,15 @@ PHP_FUNCTION(nysiis)
 		Z_PARAM_LONG(max_length)
 	ZEND_PARSE_PARAMETERS_END();
 
-	out = ny_encode(ZSTR_VAL(input), ZSTR_LEN(input), max_length);
-	RETURN_STR(out);
+	RETURN_STR(ny_encode_string(input, max_length));
 }
 
 PHP_FUNCTION(nysiis_match)
 {
 	zend_string *a, *b;
 	zend_long max_length = 6;
-	zend_string *ka, *kb;
-	zend_bool matched = 0;
+	char ka[NY_LOCAL_CAP], kb[NY_LOCAL_CAP];
+	size_t len_a, len_b;
 
 	ZEND_PARSE_PARAMETERS_START(2, 3)
 		Z_PARAM_STR(a)
@@ -206,23 +227,18 @@ PHP_FUNCTION(nysiis_match)
 		Z_PARAM_LONG(max_length)
 	ZEND_PARSE_PARAMETERS_END();
 
-	ka = ny_encode(ZSTR_VAL(a), ZSTR_LEN(a), max_length);
-	if (ZSTR_LEN(ka) == 0) {
-		zend_string_release(ka);
+	/* Do not keep two heap-sized work areas live for long operands. */
+	if (ZSTR_LEN(a) > NY_LOCAL_CAP - 2 || ZSTR_LEN(b) > NY_LOCAL_CAP - 2) {
+		RETURN_BOOL(ny_match_long(a, b, max_length));
+	}
+
+	len_a = ny_encode(ZSTR_VAL(a), ZSTR_LEN(a), max_length, ka);
+	if (len_a == 0) {
 		RETURN_FALSE;
 	}
 	if (zend_string_equals(a, b)) {
-		zend_string_release(ka);
 		RETURN_TRUE;
 	}
-	kb = ny_encode(ZSTR_VAL(b), ZSTR_LEN(b), max_length);
-
-	if (ZSTR_LEN(kb) > 0) {
-		matched = zend_string_equals(ka, kb);
-	}
-
-	zend_string_release(ka);
-	zend_string_release(kb);
-
-	RETURN_BOOL(matched);
+	len_b = ny_encode(ZSTR_VAL(b), ZSTR_LEN(b), max_length, kb);
+	RETURN_BOOL(len_a == len_b && memcmp(ka, kb, len_a) == 0);
 }
