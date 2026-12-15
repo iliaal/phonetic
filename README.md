@@ -358,9 +358,9 @@ operands of a match helper):
 | `match_rating`, `match_rating_compare` | not capped | encodes (bounded by memory) |
 
 Double Metaphone checks the folded-byte limit for each operand it encodes;
-`max_length` separately limits the returned keys. See the
-[folded-input bound](src/double_metaphone.c#L28-L33) and its
-[`dmet_codes()` validation](src/double_metaphone.c#L770-L785).
+`max_length` separately limits the returned keys. The bound is
+`DMET_MAX_FOLDED_INPUT`, and `dmet_codes()` checks it, both in
+[src/double_metaphone.c](src/double_metaphone.c).
 
 Double Metaphone, NYSIIS, and Match Rating run in linear time. Match Rating uses
 constant temporary space; Double Metaphone and NYSIIS use linear space. Bound
