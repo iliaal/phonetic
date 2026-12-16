@@ -11,8 +11,8 @@ pathological input.
 
 | Version | Supported          |
 |---------|--------------------|
-| 0.4.x   | :white_check_mark: |
-| 0.3.x   | :x:                |
+| 0.5.x   | :white_check_mark: |
+| 0.4.x   | :x:                |
 
 Pre-1.0: the current minor gets security fixes, and the API may still
 move between minors until 1.0.
