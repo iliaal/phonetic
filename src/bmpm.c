@@ -767,12 +767,21 @@ typedef struct {
 	int             nalts;
 } rule_decoded;
 
+/* One bucket entry: the rule, its pattern length and second code point
+ * (0 for one-code-point patterns), so a length or second-code-point reject
+ * skips the decoded rule. */
+typedef struct {
+	int      r;
+	int      plen;
+	uint32_t c1;
+} bk_rule;
+
 /* Bucket by first code point, preserving original rule order for first-match
  * semantics. bk_off/bk_cnt index slices of order[]; bk_cp is sorted. */
 typedef struct {
 	rule_decoded *decoded;   /* [count], parallel to rs->rules */
 	uint32_t     *arena;     /* flat decoded-pattern storage */
-	int          *order;     /* [count], rule indices grouped by bucket */
+	bk_rule      *order;     /* [count], rules grouped by bucket */
 	uint32_t     *bk_cp;     /* [nbk], sorted distinct first code points */
 	int          *bk_off;    /* [nbk] */
 	int          *bk_cnt;    /* [nbk] */
@@ -835,12 +844,13 @@ static zend_result bm_run_main(pbuilder *pb, const bmpm_ruleset *rs, const rules
 		if (rs_dispatch(ix, cp[i], &off, &cnt)) {
 			int t;
 			for (t = 0; t < cnt; t++) {
-				int r = ix->order[off + t];
-				const uint32_t *pat = ix->decoded[r].pat;
-				int plen = ix->decoded[r].plen;
-				if (plen <= 0) continue;   /* empty pattern: adv=0 would loop forever */
+				const bk_rule *e = &ix->order[off + t];
+				int r = e->r;
+				int plen = e->plen;
+				/* The bucket fixed pat[0] == cp[i]; check the rest. */
 				if (plen > n - i) continue;
-				if (!bm_seqeq(cp + i, plen, pat, plen)) continue;
+				if (plen > 1 && (cp[i + 1] != e->c1
+						|| !bm_seqeq(cp + i + 2, plen - 2, ix->decoded[r].pat + 2, plen - 2))) continue;
 				if (!bm_ctx_match(&ix->decoded[r].rctx, cp + i + plen, n - i - plen)) continue;
 				if (!bm_ctx_match(&ix->decoded[r].lctx, cp, i)) continue;
 				if (pb_apply(pb, ix->decoded[r].alts, ix->decoded[r].nalts, max, bud) == FAILURE) {
@@ -911,7 +921,7 @@ static zend_result bm_apply_final(pbuilder *pb, const bmpm_ruleset *rs, const ru
 
 		for (pi = 0; pi < pb->n; pi++) {
 			phon_t *P = &pb->a[pi];
-			int tn, i;
+			int tn, i, lit;
 			uint32_t stk[512];
 			uint32_t *tcp;
 			size_t si;
@@ -928,20 +938,28 @@ static zend_result bm_apply_final(pbuilder *pb, const bmpm_ruleset *rs, const ru
 				for (i = 0; i < tn; i++) tcp[i] = (unsigned char) pt[i];
 			}
 
+			/* Unmatched bytes copy through unchanged; append each run of them
+			 * at once instead of one byte per pass over sub. */
+			lit = -1;
 			i = 0;
 			while (i < tn) {
 				int adv = 1, found = 0, off = 0, cnt = 0;
 				if (rs_dispatch(ix, tcp[i], &off, &cnt)) {
 					int t;
 					for (t = 0; t < cnt; t++) {
-						int r = ix->order[off + t];
-						const uint32_t *pat = ix->decoded[r].pat;
-						int plen = ix->decoded[r].plen;
-						if (plen <= 0) continue;   /* empty pattern: adv=0 would loop forever */
+						const bk_rule *e = &ix->order[off + t];
+						int r = e->r;
+						int plen = e->plen;
+						/* The bucket fixed pat[0] == tcp[i]; check the rest. */
 						if (plen > tn - i) continue;
-						if (!bm_seqeq(tcp + i, plen, pat, plen)) continue;
+						if (plen > 1 && (tcp[i + 1] != e->c1
+								|| !bm_seqeq(tcp + i + 2, plen - 2, ix->decoded[r].pat + 2, plen - 2))) continue;
 						if (!bm_ctx_match(&ix->decoded[r].rctx, tcp + i + plen, tn - i - plen)) continue;
 						if (!bm_ctx_match(&ix->decoded[r].lctx, tcp, i)) continue;
+						if (lit >= 0) {
+							pb_append_all(&sub, PHON_T(P) + lit, (size_t) (i - lit));
+							lit = -1;
+						}
 						if (pb_apply(&sub, ix->decoded[r].alts, ix->decoded[r].nalts, max, bud) == FAILURE) {
 							if (tcp != stk) efree(tcp);
 							pb_free(&sub);
@@ -954,11 +972,13 @@ static zend_result bm_apply_final(pbuilder *pb, const bmpm_ruleset *rs, const ru
 						break;
 					}
 				}
-				if (!found) {
-					char ch = (char) tcp[i];
-					pb_append_all(&sub, &ch, 1);
+				if (!found && lit < 0) {
+					lit = i;
 				}
 				i += adv;
+			}
+			if (lit >= 0) {
+				pb_append_all(&sub, PHON_T(P) + lit, (size_t) (tn - lit));
 			}
 			if (tcp != stk) efree(tcp);
 
@@ -1739,7 +1759,7 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 	}
 
 	ix->nbk = nf;
-	ix->order = pemalloc(rs->count * sizeof(int), 1);
+	ix->order = pemalloc(rs->count * sizeof(bk_rule), 1);
 	ix->bk_cp = pemalloc((nf ? (size_t) nf : 1) * sizeof(uint32_t), 1);
 	ix->bk_off = pemalloc((nf ? (size_t) nf : 1) * sizeof(int), 1);
 	ix->bk_cnt = pemalloc((nf ? (size_t) nf : 1) * sizeof(int), 1);
@@ -1749,7 +1769,14 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 		ix->bk_cp[k] = c;
 		ix->bk_off[k] = op;
 		for (i = 0; i < rs->count; i++) {    /* original order within bucket */
-			if (ix->decoded[i].plen > 0 && ix->decoded[i].pat[0] == c) { ix->order[op++] = (int) i; cnt++; }
+			/* Empty patterns get no bucket, so an entry always advances. */
+			if (ix->decoded[i].plen > 0 && ix->decoded[i].pat[0] == c) {
+				bk_rule *e = &ix->order[op++];
+				e->r = (int) i;
+				e->plen = ix->decoded[i].plen;
+				e->c1 = e->plen > 1 ? ix->decoded[i].pat[1] : 0;
+				cnt++;
+			}
 		}
 		ix->bk_cnt[k] = cnt;
 		if (c < 128) ix->ascii_bk[c] = k;

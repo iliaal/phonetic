@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `bmpm()` and `bmpm_match()` check a rule's length and second code point before reading
+  it and append unmatched final-pass bytes in runs: 57 parity names encode in 3,106 ns, not
+  3,427 ns, per call (median of 31 runs, PHP 8.3.6, Intel Xeon @ 2.30GHz x86-64). Same codes.
 - `nysiis_match()` compares keys in stack buffers when both operands are at
   most 127 bytes. NYSIIS also folds ASCII with one range check. Comparing 30 adjacent surname pairs at the default key length
   took 72.08 ns instead of 92.91 ns per pair (PHP 8.4.28, AMD EPYC 9V74
