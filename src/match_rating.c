@@ -194,41 +194,40 @@ static int mra_iequals(const char *a, size_t al, const char *b, size_t bl)
 	return 1;
 }
 
-/* Process left-to-right then right-to-left, blanking identical characters at
- * mirrored positions; return 6 minus the longer remaining length. */
+/* Count up to six matching positions in pairs, then four-bit groups. */
+static zend_always_inline unsigned mra_count_positions(unsigned positions)
+{
+	positions -= (positions >> 1) & 0x15u;
+	positions = (positions & 0x33u) + ((positions >> 2) & 0x33u);
+	return (positions + (positions >> 4)) & 0x0fu;
+}
+
+/* Keep left- and right-aligned matches in a mask for each original key.
+ * Both passes compare the original characters; an index removed by both
+ * passes still counts only once. */
 static int mra_ltr_rtl(const char *a, size_t na, const char *b, size_t nb)
 {
-	/* mra_encode bounds each input to six bytes. */
-	char ca[8], cb[8];
-	int n1 = (int) na - 1;
-	int n2 = (int) nb - 1;
-	int i, la = 0, lb = 0, longer;
-
 	if (na > 6 || nb > 6) {
 		return 0;
 	}
-	ZEND_ASSERT(na <= sizeof(ca) && nb <= sizeof(cb));
-	memcpy(ca, a, na);
-	memcpy(cb, b, nb);
+	size_t limit = na < nb ? na : nb;
+	unsigned removed_a = 0, removed_b = 0;
 
-	for (i = 0; i < (int) na; i++) {
-		if (i > n2) {
-			break;
-		}
+	for (size_t i = 0; i < limit; i++) {
 		if (a[i] == b[i]) {
-			ca[i] = ' ';
-			cb[i] = ' ';
+			removed_a |= 1u << i;
+			removed_b |= 1u << i;
 		}
-		if (a[n1 - i] == b[n2 - i]) {
-			ca[n1 - i] = ' ';
-			cb[n2 - i] = ' ';
+		size_t ar = na - 1 - i, br = nb - 1 - i;
+		if (a[ar] == b[br]) {
+			removed_a |= 1u << ar;
+			removed_b |= 1u << br;
 		}
 	}
 
-	for (i = 0; i < (int) na; i++) if (ca[i] != ' ') la++;
-	for (i = 0; i < (int) nb; i++) if (cb[i] != ' ') lb++;
-	longer = la > lb ? la : lb;
-	return 6 - longer;
+	int la = (int) na - (int) mra_count_positions(removed_a);
+	int lb = (int) nb - (int) mra_count_positions(removed_b);
+	return 6 - (la > lb ? la : lb);
 }
 
 PHP_FUNCTION(match_rating)

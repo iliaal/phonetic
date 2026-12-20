@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `match_rating_compare()` tracks removed positions with two bitmasks when
+  comparing non-empty codices within the allowed length difference, after
+  the raw equality check. On AMD EPYC 9V74 Linux x86-64 (PHP 8.4.28),
+  comparing 18 English name pairs took 76.56 ns instead of 86.56 ns per pair.
+  Encodings and match results are unchanged.
 - `bmpm()` and `bmpm_match()` check a rule's length and second code point before reading
   it and append unmatched final-pass bytes in runs: 57 parity names encode in 3,106 ns, not
   3,427 ns, per call (median of 31 runs, PHP 8.3.6, Intel Xeon @ 2.30GHz x86-64). Same codes.

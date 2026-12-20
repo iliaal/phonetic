@@ -26,6 +26,12 @@ $cases = [
     // Sum 12: minimum rating drops to 2.
     ['BCDFGH', 'BCJKLM', true],
     ['BCDFGH', 'BJKLMN', false],
+    // Left and right alignment can remove the same index twice in the
+    // shorter codex, but different indexes in the longer one.
+    ['BCBC', 'BDBDBD', true],
+    // A left/right overlap in equal-length codices still removes one
+    // position, not two (one match falls below the sum-12 threshold).
+    ['BCDFGH', 'BJLMNP', false],
     // A length gap of two is allowed. Three is rejected even though the
     // shared BCD prefix would otherwise meet the sum-9 minimum rating.
     ['BCD', 'BCDFG', true],
