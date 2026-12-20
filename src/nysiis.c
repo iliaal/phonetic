@@ -223,13 +223,21 @@ PHP_FUNCTION(nysiis_match)
 		Z_PARAM_LONG(max_length)
 	ZEND_PARSE_PARAMETERS_END();
 
-	/* Any ASCII letter produces a nonempty key: rewrites retain the
-	 * first letter and a positive length limit keeps at least one byte. */
+	/* Only an initial A can disappear when cleanup strips S then A.
+	 * Encode that case once to distinguish an empty key from e.g. "A". */
 	if (zend_string_equals(a, b)) {
 		const char *name = ZSTR_VAL(a);
 		for (size_t i = 0; i < ZSTR_LEN(a); i++) {
 			unsigned int c = (unsigned char) name[i] | 0x20u;
 			if (c - 'a' <= 'z' - 'a') {
+				if (c == 'a') {
+					char *key = ny_buffer(ZSTR_LEN(a), ka);
+					len_a = ny_encode(name, ZSTR_LEN(a), max_length, key);
+					if (key != ka) {
+						efree(key);
+					}
+					RETURN_BOOL(len_a != 0);
+				}
 				RETURN_TRUE;
 			}
 		}

@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- For byte-identical inputs, `nysiis_match()` checks whether an ASCII letter
-  exists instead of building a key. On Intel Xeon Platinum 8573C Linux x86-64
-  (PHP 8.4.28), a 36-pair surname workload with one-third exact duplicates
-  took 120.76 ns rather than 136.34 ns per pair; distinct-only timings
-  overlapped. Match results are unchanged.
+- For byte-identical names, `nysiis_match()` avoids encoding when the key is
+  known to be nonempty; ambiguous A-initial names are encoded once. On Intel
+  Xeon Platinum 8573C Linux x86-64 (PHP 8.4.28), 36 exact-duplicate surname
+  pairs took 81.46 ns rather than 105.21 ns per pair. Mixed and distinct-only
+  timings overlapped. Match results are unchanged.
 - `match_rating_compare()` tracks removed positions with two bitmasks when
   comparing non-empty codices within the allowed length difference, after
   the raw equality check. On AMD EPYC 9V74 Linux x86-64 (PHP 8.4.28),

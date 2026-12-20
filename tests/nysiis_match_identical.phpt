@@ -1,11 +1,17 @@
 --TEST--
-NYSIIS compares identical names only when they contain an ASCII letter
+NYSIIS compares identical names only when the shared key is nonempty
 --EXTENSIONS--
 phonetic
 --FILE--
 <?php
 foreach ([
     'Smith' => true,
+    'A' => true,
+    'Ash' => false,
+    'AS' => false,
+    ' Ada' => true,
+    str_repeat('-', 124) . 'Ash' => false,
+    str_repeat('-', 125) . 'Ash' => false,
     'Élodie' => true,
     'ÉÅØ' => false,
     'Иванов' => false,
@@ -18,7 +24,8 @@ foreach ([
 ] as $name => $expected) {
     $copy = substr($name . '!', 0, -1);
     foreach ([-1, 0, 1, 6, PHP_INT_MAX] as $maxLength) {
-        if (nysiis_match($name, $copy, $maxLength) !== $expected) {
+        if ((nysiis($name, $maxLength) !== '') !== $expected
+            || nysiis_match($name, $copy, $maxLength) !== $expected) {
             echo "incorrect comparison at ", strlen($name), " bytes, limit $maxLength\n";
         }
     }
