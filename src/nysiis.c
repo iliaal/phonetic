@@ -187,13 +187,9 @@ static zend_never_inline zend_bool ny_match_long(zend_string *a, zend_string *b,
 	zend_bool matched = 0;
 
 	if (ZSTR_LEN(ka) != 0) {
-		if (zend_string_equals(a, b)) {
-			matched = 1;
-		} else {
-			zend_string *kb = ny_encode_string(b, max_length);
-			matched = zend_string_equals(ka, kb);
-			zend_string_release(kb);
-		}
+		zend_string *kb = ny_encode_string(b, max_length);
+		matched = zend_string_equals(ka, kb);
+		zend_string_release(kb);
 	}
 	zend_string_release(ka);
 	return matched;
@@ -227,6 +223,27 @@ PHP_FUNCTION(nysiis_match)
 		Z_PARAM_LONG(max_length)
 	ZEND_PARSE_PARAMETERS_END();
 
+	/* Only an initial A can disappear when cleanup strips S then A.
+	 * Encode that case once to distinguish an empty key from e.g. "A". */
+	if (zend_string_equals(a, b)) {
+		const char *name = ZSTR_VAL(a);
+		for (size_t i = 0; i < ZSTR_LEN(a); i++) {
+			unsigned int c = (unsigned char) name[i] | 0x20u;
+			if (c - 'a' <= 'z' - 'a') {
+				if (c == 'a') {
+					char *key = ny_buffer(ZSTR_LEN(a), ka);
+					len_a = ny_encode(name, ZSTR_LEN(a), max_length, key);
+					if (key != ka) {
+						efree(key);
+					}
+					RETURN_BOOL(len_a != 0);
+				}
+				RETURN_TRUE;
+			}
+		}
+		RETURN_FALSE;
+	}
+
 	/* Do not keep two heap-sized work areas live for long operands. */
 	if (ZSTR_LEN(a) > NY_LOCAL_CAP - 2 || ZSTR_LEN(b) > NY_LOCAL_CAP - 2) {
 		RETURN_BOOL(ny_match_long(a, b, max_length));
@@ -235,9 +252,6 @@ PHP_FUNCTION(nysiis_match)
 	len_a = ny_encode(ZSTR_VAL(a), ZSTR_LEN(a), max_length, ka);
 	if (len_a == 0) {
 		RETURN_FALSE;
-	}
-	if (zend_string_equals(a, b)) {
-		RETURN_TRUE;
 	}
 	len_b = ny_encode(ZSTR_VAL(b), ZSTR_LEN(b), max_length, kb);
 	RETURN_BOOL(len_a == len_b && memcmp(ka, kb, len_a) == 0);
