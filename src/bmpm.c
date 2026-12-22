@@ -767,6 +767,83 @@ typedef struct {
 	int             nalts;
 } rule_decoded;
 
+/* Pure-ASCII flat rule representation for final rulesets. Phoneme text is
+ * ASCII (generated from ASCII rule outputs), so rulesets whose patterns and
+ * non-regex contexts are all ASCII can match bytes directly without widening
+ * each phoneme to uint32_t or chasing through decoded[r]. */
+static zend_always_inline int bm_seqeq8(const uint8_t *a, int an, const uint8_t *b, int bn)
+{
+	return an == bn && (an == 0 || memcmp(a, b, (size_t) an) == 0);
+}
+
+static zend_always_inline int bm_prefixeq8(const uint8_t *seg, int sn, const uint8_t *p, int pn)
+{
+	return pn <= sn && (pn == 0 || memcmp(seg, p, (size_t) pn) == 0);
+}
+
+static zend_always_inline int bm_suffixeq8(const uint8_t *seg, int sn, const uint8_t *p, int pn)
+{
+	return pn <= sn && (pn == 0 || memcmp(seg + sn - pn, p, (size_t) pn) == 0);
+}
+
+typedef struct {
+	uint8_t  kind;
+	uint8_t  sn;
+	uint8_t  should;
+	union {
+		const uint8_t *s;
+		struct { uint64_t lo, hi; } cls;
+		const ctx_t   *full;
+	} u;
+} actx_t;
+
+static zend_always_inline int bm_actx_cls_match(const actx_t *c, uint8_t ch)
+{
+	int m;
+	if (ch < 64) {
+		m = (int) ((c->u.cls.lo >> ch) & 1u);
+	} else if (ch < 128) {
+		m = (int) ((c->u.cls.hi >> (ch - 64)) & 1u);
+	} else {
+		m = 0;
+	}
+	return m == c->should;
+}
+
+static zend_always_inline int bm_actx_match(const actx_t *c, const uint8_t *seg, int sn)
+{
+	switch (c->kind) {
+		case CTX_ANY:         return 1;
+		case CTX_EQ:          return bm_seqeq8(seg, sn, c->u.s, c->sn);
+		case CTX_PREFIX:      return bm_prefixeq8(seg, sn, c->u.s, c->sn);
+		case CTX_SUFFIX:      return bm_suffixeq8(seg, sn, c->u.s, c->sn);
+		case CTX_CLASS_ONLY:  return sn == 1 && bm_actx_cls_match(c, seg[0]);
+		case CTX_CLASS_FIRST: return sn > 0 && bm_actx_cls_match(c, seg[0]);
+		case CTX_CLASS_LAST:  return sn > 0 && bm_actx_cls_match(c, seg[sn - 1]);
+		case CTX_REGEX: {
+			uint32_t tmp[512];
+			uint32_t *w = sn <= 512 ? tmp : safe_emalloc((size_t) sn, sizeof(uint32_t), 0);
+			int k, r;
+			for (k = 0; k < sn; k++) w[k] = seg[k];
+			r = bm_atoms_find(c->u.full->as, c->u.full->ae, c->u.full->atoms, c->u.full->na, w, sn);
+			if (w != tmp) efree(w);
+			return r;
+		}
+	}
+	return 0;
+}
+
+typedef struct {
+	uint8_t        plen;
+	uint8_t        c1;
+	uint8_t        skip_c1;
+	uint8_t        nalts;
+	const uint8_t *pat;
+	actx_t         rctx;
+	actx_t         lctx;
+	alt_t         *alts;
+} arule_t;
+
 /* One bucket entry: the rule, its pattern length and second code point
  * (0 for one-code-point patterns), so a length or second-code-point reject
  * skips the decoded rule. */
@@ -788,6 +865,9 @@ typedef struct {
 	int           nbk;
 	size_t        count;
 	int           ascii_bk[128];   /* bucket for ASCII code points, -1 if none */
+	arule_t      *aorder;          /* flat ASCII rules in bucket order for final rulesets, or NULL */
+	int           abk_off[128];
+	int           abk_cnt[128];
 } ruleset_index;
 
 static ruleset_index *g_rs_index;   /* [bmpm_rulesets_count] */
@@ -886,6 +966,109 @@ static int bm_phon_qcmp(const void *va, const void *vb)
 	return bm_phon_cmp(PHON_T(a), a->tn, PHON_T(b), b->tn);
 }
 
+/* Transcribe one ASCII phoneme through a final ruleset into sub.
+ * Uses the flat byte-level table when available (all bundled final rulesets
+ * qualify), otherwise falls back to the general code-point matcher.
+ * Unmatched bytes copy through unchanged; append each run at once. */
+static zend_result bm_final_transcribe(pbuilder *sub, const ruleset_index *ix,
+                                       const uint8_t *pt, int tn, int max, bm_budget *bud)
+{
+	int lit = -1, i = 0;
+
+	if (EXPECTED(ix->aorder != NULL)) {
+		while (i < tn) {
+			int adv = 1, found = 0;
+			unsigned char ch = pt[i];
+			int cnt = ch < 128 ? ix->abk_cnt[ch] : 0;
+			if (cnt > 0) {
+				const arule_t *base = ix->aorder + ix->abk_off[ch];
+				int rem = tn - i;
+				int t;
+				for (t = 0; t < cnt; t++) {
+					const arule_t *ar = &base[t];
+					int plen = ar->plen;
+					if (plen > rem) {
+						/* All remaining rules in this c1 run require at least 2 bytes. */
+						if (rem < 2 && plen > 1) {
+							t = ar->skip_c1 - 1;
+						}
+						continue;
+					}
+					if (plen > 1) {
+						if (pt[i + 1] != ar->c1) {
+							t = ar->skip_c1 - 1;
+							continue;
+						}
+						if (plen > 2 && memcmp(pt + i + 2, ar->pat + 2, (size_t) (plen - 2)) != 0) {
+							continue;
+						}
+					}
+					if (!bm_actx_match(&ar->rctx, pt + i + plen, rem - plen)) continue;
+					if (!bm_actx_match(&ar->lctx, pt, i)) continue;
+					if (lit >= 0) {
+						pb_append_all(sub, (const char *) pt + lit, (size_t) (i - lit));
+						lit = -1;
+					}
+					if (pb_apply(sub, ar->alts, ar->nalts, max, bud) == FAILURE) {
+						return FAILURE;
+					}
+					found = 1;
+					adv = plen;
+					break;
+				}
+			}
+			if (!found && lit < 0) lit = i;
+			i += adv;
+		}
+		if (lit >= 0) {
+			pb_append_all(sub, (const char *) pt + lit, (size_t) (tn - lit));
+		}
+		return SUCCESS;
+	}
+
+	{
+		uint32_t stk[512];
+		uint32_t *tcp = tn <= 512 ? stk : safe_emalloc((size_t) tn, sizeof(uint32_t), 0);
+		for (i = 0; i < tn; i++) tcp[i] = pt[i];
+		lit = -1;
+		i = 0;
+		while (i < tn) {
+			int adv = 1, found = 0, off = 0, cnt = 0;
+			if (rs_dispatch(ix, tcp[i], &off, &cnt)) {
+				int t;
+				for (t = 0; t < cnt; t++) {
+					const bk_rule *e = &ix->order[off + t];
+					int r = e->r;
+					int plen = e->plen;
+					if (plen > tn - i) continue;
+					if (plen > 1 && (tcp[i + 1] != e->c1
+							|| !bm_seqeq(tcp + i + 2, plen - 2, ix->decoded[r].pat + 2, plen - 2))) continue;
+					if (!bm_ctx_match(&ix->decoded[r].rctx, tcp + i + plen, tn - i - plen)) continue;
+					if (!bm_ctx_match(&ix->decoded[r].lctx, tcp, i)) continue;
+					if (lit >= 0) {
+						pb_append_all(sub, (const char *) pt + lit, (size_t) (i - lit));
+						lit = -1;
+					}
+					if (pb_apply(sub, ix->decoded[r].alts, ix->decoded[r].nalts, max, bud) == FAILURE) {
+						if (tcp != stk) efree(tcp);
+						return FAILURE;
+					}
+					found = 1;
+					adv = plen;
+					break;
+				}
+			}
+			if (!found && lit < 0) lit = i;
+			i += adv;
+		}
+		if (lit >= 0) {
+			pb_append_all(sub, (const char *) pt + lit, (size_t) (tn - lit));
+		}
+		if (tcp != stk) efree(tcp);
+		return SUCCESS;
+	}
+}
+
 /* Apply a final ruleset (common, then language-specific). Re-transcribes each
  * phoneme's text, then collapses duplicates by text while unioning language
  * sets, leaving the result ordered by the phoneme comparator. */
@@ -921,66 +1104,18 @@ static zend_result bm_apply_final(pbuilder *pb, const bmpm_ruleset *rs, const ru
 
 		for (pi = 0; pi < pb->n; pi++) {
 			phon_t *P = &pb->a[pi];
-			int tn, i, lit;
-			uint32_t stk[512];
-			uint32_t *tcp;
 			size_t si;
 
 			/* The previous phoneme's texts were moved to result or freed. */
 			sub.n = 0;
 			pb_seed(&sub, P->langs);
 
-			/* Phoneme text is ASCII, so bytes can be widened without UTF-8 decoding. */
-			tcp = P->tn <= 512 ? stk : safe_emalloc(P->tn, sizeof(uint32_t), 0);
-			tn = (int) P->tn;
-			{
-				const char *pt = PHON_T(P);
-				for (i = 0; i < tn; i++) tcp[i] = (unsigned char) pt[i];
+			if (bm_final_transcribe(&sub, ix, (const uint8_t *) PHON_T(P), (int) P->tn, max, bud) == FAILURE) {
+				pb_free(&sub);
+				if (hashed) zend_hash_destroy(&seen);
+				pb_free(&result);
+				return FAILURE;
 			}
-
-			/* Unmatched bytes copy through unchanged; append each run of them
-			 * at once instead of one byte per pass over sub. */
-			lit = -1;
-			i = 0;
-			while (i < tn) {
-				int adv = 1, found = 0, off = 0, cnt = 0;
-				if (rs_dispatch(ix, tcp[i], &off, &cnt)) {
-					int t;
-					for (t = 0; t < cnt; t++) {
-						const bk_rule *e = &ix->order[off + t];
-						int r = e->r;
-						int plen = e->plen;
-						/* The bucket fixed pat[0] == tcp[i]; check the rest. */
-						if (plen > tn - i) continue;
-						if (plen > 1 && (tcp[i + 1] != e->c1
-								|| !bm_seqeq(tcp + i + 2, plen - 2, ix->decoded[r].pat + 2, plen - 2))) continue;
-						if (!bm_ctx_match(&ix->decoded[r].rctx, tcp + i + plen, tn - i - plen)) continue;
-						if (!bm_ctx_match(&ix->decoded[r].lctx, tcp, i)) continue;
-						if (lit >= 0) {
-							pb_append_all(&sub, PHON_T(P) + lit, (size_t) (i - lit));
-							lit = -1;
-						}
-						if (pb_apply(&sub, ix->decoded[r].alts, ix->decoded[r].nalts, max, bud) == FAILURE) {
-							if (tcp != stk) efree(tcp);
-							pb_free(&sub);
-							if (hashed) zend_hash_destroy(&seen);
-							pb_free(&result);
-							return FAILURE;
-						}
-						found = 1;
-						adv = plen;
-						break;
-					}
-				}
-				if (!found && lit < 0) {
-					lit = i;
-				}
-				i += adv;
-			}
-			if (lit >= 0) {
-				pb_append_all(&sub, PHON_T(P) + lit, (size_t) (tn - lit));
-			}
-			if (tcp != stk) efree(tcp);
 
 			for (si = 0; si < sub.n; si++) {
 				phon_t *np = &sub.a[si];
@@ -1713,6 +1848,9 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 	ix->decoded = NULL; ix->arena = NULL; ix->order = NULL;
 	ix->bk_cp = NULL; ix->bk_off = NULL; ix->bk_cnt = NULL;
 	ix->nbk = 0; ix->count = rs->count;
+	ix->aorder = NULL;
+	memset(ix->abk_off, 0, sizeof(ix->abk_off));
+	memset(ix->abk_cnt, 0, sizeof(ix->abk_cnt));
 	for (k = 0; k < 128; k++) ix->ascii_bk[k] = -1;
 
 	if (rs->rules == NULL || rs->count == 0) return;
@@ -1780,6 +1918,94 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 		}
 		ix->bk_cnt[k] = cnt;
 		if (c < 128) ix->ascii_bk[c] = k;
+	}
+
+	if (rs->rule_type != BMPM_RULES && rs->count > 0) {
+		int all_ascii = 1;
+		for (i = 0; i < rs->count && all_ascii; i++) {
+			const rule_decoded *rd = &ix->decoded[i];
+			int j;
+			if (rd->plen > 255 || rd->nalts > 255) { all_ascii = 0; break; }
+			for (j = 0; j < rd->plen; j++) if (rd->pat[j] >= 128) { all_ascii = 0; break; }
+			if (rd->lctx.kind != CTX_REGEX) {
+				if (rd->lctx.sn > 255) { all_ascii = 0; break; }
+				for (j = 0; j < rd->lctx.sn; j++) if (rd->lctx.s[j] >= 128) { all_ascii = 0; break; }
+			}
+			if (rd->rctx.kind != CTX_REGEX) {
+				if (rd->rctx.sn > 255) { all_ascii = 0; break; }
+				for (j = 0; j < rd->rctx.sn; j++) if (rd->rctx.s[j] >= 128) { all_ascii = 0; break; }
+			}
+		}
+		for (k = 0; k < nf && all_ascii; k++) {
+			if (ix->bk_cp[k] >= 128 || ix->bk_cnt[k] > 255) {
+				all_ascii = 0;
+			}
+		}
+		if (all_ascii) {
+			int total_b = 0;
+			arule_t *ao = pecalloc(rs->count, sizeof(arule_t), 1);
+			for (k = 0; k < 128; k++) {
+				int bk = ix->ascii_bk[k];
+				int off, cnt, j;
+				if (bk < 0) continue;
+				off = ix->bk_off[bk];
+				cnt = ix->bk_cnt[bk];
+				ix->abk_off[k] = total_b;
+				ix->abk_cnt[k] = cnt;
+				for (j = 0; j < cnt; j++) {
+					int r = ix->order[off + j].r;
+					const rule_decoded *rd = &ix->decoded[r];
+					arule_t *ar = &ao[total_b + j];
+					int q;
+					ar->plen = (uint8_t) rd->plen;
+					ar->c1 = rd->plen > 1 ? (uint8_t) rd->pat[1] : 0;
+					ar->nalts = (uint8_t) rd->nalts;
+					ar->alts = rd->alts;
+					if (rd->plen > 0) {
+						uint8_t *pb = bm_minit_alloc((size_t) rd->plen);
+						for (q = 0; q < rd->plen; q++) pb[q] = (uint8_t) rd->pat[q];
+						ar->pat = pb;
+					}
+					for (q = 0; q < 2; q++) {
+						const ctx_t *sc = (q == 0) ? &rd->rctx : &rd->lctx;
+						actx_t *dc = (q == 0) ? &ar->rctx : &ar->lctx;
+						dc->kind = (uint8_t) sc->kind;
+						dc->sn = (uint8_t) sc->sn;
+						dc->should = (uint8_t) sc->should;
+						if (sc->kind == CTX_REGEX) {
+							dc->u.full = sc;
+						} else if (sc->kind == CTX_CLASS_ONLY || sc->kind == CTX_CLASS_FIRST || sc->kind == CTX_CLASS_LAST) {
+							uint64_t lo = 0, hi = 0;
+							int z;
+							for (z = 0; z < sc->sn; z++) {
+								if (sc->s[z] < 64) lo |= 1ull << sc->s[z];
+								else hi |= 1ull << (sc->s[z] - 64);
+							}
+							dc->u.cls.lo = lo;
+							dc->u.cls.hi = hi;
+						} else if (sc->sn > 0) {
+							uint8_t *sb = bm_minit_alloc((size_t) sc->sn);
+							int z;
+							for (z = 0; z < sc->sn; z++) sb[z] = (uint8_t) sc->s[z];
+							dc->u.s = sb;
+						}
+					}
+				}
+				/* Consecutive rules sharing plen > 1 and c1 can be skipped together. */
+				for (j = cnt - 1; j >= 0; j--) {
+					arule_t *ar = &ao[total_b + j];
+					if (ar->plen > 1 && j + 1 < cnt
+							&& ao[total_b + j + 1].plen > 1
+							&& ao[total_b + j + 1].c1 == ar->c1) {
+						ar->skip_c1 = ao[total_b + j + 1].skip_c1;
+					} else {
+						ar->skip_c1 = (uint8_t) (j + 1);
+					}
+				}
+				total_b += cnt;
+			}
+			ix->aorder = ao;
+		}
 	}
 	pefree(firsts, 1);
 }
@@ -1857,6 +2083,7 @@ void bmpm_mshutdown(void)
 			if (ix->bk_cp) pefree(ix->bk_cp, 1);
 			if (ix->bk_off) pefree(ix->bk_off, 1);
 			if (ix->bk_cnt) pefree(ix->bk_cnt, 1);
+			if (ix->aorder) pefree(ix->aorder, 1);
 		}
 		pefree(g_rs_index, 1);
 		g_rs_index = NULL;
