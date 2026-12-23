@@ -786,6 +786,53 @@ static zend_always_inline int bm_suffixeq8(const uint8_t *seg, int sn, const uin
 	return pn <= sn && (pn == 0 || memcmp(seg + sn - pn, p, (size_t) pn) == 0);
 }
 
+/* Byte-level equivalent of bm_atoms_find() for ASCII-path segments: same
+ * anchors, same atom order, no widening copy of the segment. A byte equals a
+ * code point only when both have the same value, so comparing the byte with
+ * the uint32_t literal or class member keeps bm_atoms_find()'s result. */
+static zend_always_inline int bm_atom_match8(const atom_t *a, uint32_t c)
+{
+	if (a->is_class) {
+		int m = bm_classmember(a->cls, a->cn, c);
+		return a->negate ? !m : m;
+	}
+	return c == a->lit;
+}
+
+static zend_always_inline int bm_atoms_match_at8(const uint8_t *seg, int sn, const atom_t *atoms, int na, int p)
+{
+	int k;
+	for (k = 0; k < na; k++) {
+		if (p + k >= sn) return 0;
+		if (!bm_atom_match8(&atoms[k], seg[p + k])) return 0;
+	}
+	return 1;
+}
+
+static int bm_atoms_find8(int as, int ae, const atom_t *atoms, int na, const uint8_t *seg, int sn)
+{
+	if (as && ae) {
+		if (sn != na) return 0;
+		return bm_atoms_match_at8(seg, sn, atoms, na, 0);
+	}
+	if (as) {
+		if (sn < na) return 0;
+		return bm_atoms_match_at8(seg, sn, atoms, na, 0);
+	}
+	if (ae) {
+		if (sn < na) return 0;
+		return bm_atoms_match_at8(seg, sn, atoms, na, sn - na);
+	}
+	{
+		int p;
+		if (na == 0) return 1;
+		for (p = 0; p + na <= sn; p++) {
+			if (bm_atoms_match_at8(seg, sn, atoms, na, p)) return 1;
+		}
+		return 0;
+	}
+}
+
 typedef struct {
 	uint8_t  kind;
 	uint8_t  sn;
@@ -820,15 +867,8 @@ static zend_always_inline int bm_actx_match(const actx_t *c, const uint8_t *seg,
 		case CTX_CLASS_ONLY:  return sn == 1 && bm_actx_cls_match(c, seg[0]);
 		case CTX_CLASS_FIRST: return sn > 0 && bm_actx_cls_match(c, seg[0]);
 		case CTX_CLASS_LAST:  return sn > 0 && bm_actx_cls_match(c, seg[sn - 1]);
-		case CTX_REGEX: {
-			uint32_t tmp[512];
-			uint32_t *w = sn <= 512 ? tmp : safe_emalloc((size_t) sn, sizeof(uint32_t), 0);
-			int k, r;
-			for (k = 0; k < sn; k++) w[k] = seg[k];
-			r = bm_atoms_find(c->u.full->as, c->u.full->ae, c->u.full->atoms, c->u.full->na, w, sn);
-			if (w != tmp) efree(w);
-			return r;
-		}
+		case CTX_REGEX:
+			return bm_atoms_find8(c->u.full->as, c->u.full->ae, c->u.full->atoms, c->u.full->na, seg, sn);
 	}
 	return 0;
 }
