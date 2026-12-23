@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `bmpm()` and `bmpm_match()` match final rulesets (`rule_type != BMPM_RULES`) whose pattern code points
+  and non-regex context code points are all `< 128`, with `plen`, `nalts`, `sn`, and bucket count each
+  `<= 255`, against byte-level tables instead of widening each phoneme to `uint32_t` (all 56 non-empty
+  bundled final rulesets qualify; `CTX_REGEX` contexts match the byte segment directly via `bm_atoms_find8()`,
+  without widening it; non-qualifying rulesets use the existing `uint32_t` fallback in `bm_final_transcribe()`).
+  `scripts/bench_bmpm_final.php --reps=15`, median of 9 interleaved ABBA cycles (18 runs per build), pinned with
+  `taskset -c 2`, both builds `-g -O2` with GCC 14.2.0, PHP 8.4.27, Intel(R) Xeon(R)
+  Processor Linux x86-64: `oracle_en` 2,542.57 to 2,206.93 ns per call (-13.2% time),
+  `ash_oracle` 1,990.49 to 1,754.19 ns (-11.9% time), `oracle_exact` 1,574.89 to 1,398.38 ns
+  (-11.2% time), `oracle_approx` 2,836.82 to 2,543.59 ns (-10.3% time), `bmpm_match` 4,663.97 to
+  4,251.03 ns (-8.9% time), `corpus` 2,630.31 to 2,404.03 ns (-8.6% time), `sep_oracle` 1,140.36 to
+  1,042.43 ns (-8.6% time), and the untouched `dm_soundex` control 199.26 to 185.81 ns (-6.7% time,
+  -13.45 ns layout shift). Same codes.
 - For byte-identical names, `nysiis_match()` avoids encoding when the key is
   known to be nonempty; ambiguous A-initial names are encoded once. On Intel
   Xeon Platinum 8573C Linux x86-64 (PHP 8.4.28), 36 exact-duplicate surname
