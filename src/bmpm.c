@@ -1308,14 +1308,18 @@ typedef struct {
 	int       as, ae;
 	atom_t   *atoms;
 	int       na;
-	langset_t mask;
-	int       accept;
+	int       anchor;    /* index of the literal atom that picks the rule's bucket */
+	langset_t keep;      /* languages left possible by a match */
 	uint64_t  req[4];    /* bm_cp_bit set of literal atoms the rule needs present to match */
 } lang_parsed;
 
+/* One bucket per bm_cp_bit() of the anchor literal. */
+#define BM_GUESS_BUCKETS 256
+
 typedef struct {
-	lang_parsed *rules;
+	lang_parsed *rules;                     /* grouped by bucket */
 	size_t       count;
+	uint32_t     off[BM_GUESS_BUCKETS + 1]; /* bucket b is rules[off[b]..off[b + 1]) */
 } langset_index;
 
 static langset_index *g_lang_index;   /* [bmpm_lang_sets_count] */
@@ -1343,7 +1347,8 @@ static langset_t bm_guess_languages(int nt, const uint32_t *cp, int n, bm_budget
 	const langset_index *li = &g_lang_index[bm_find_lang_slot(nt)];
 	langset_t mask = ls_full(nt);
 	uint64_t present[4] = { 0, 0, 0, 0 };   /* code points the input contains (see bm_cp_bit) */
-	size_t r;
+	uint64_t live[4];                       /* buckets that still hold a usable rule */
+	uint32_t r;
 
 	if (bm_budget_charge_guess(bud, (size_t) n * li->count) == FAILURE) {
 		return LS_NONE;
@@ -1354,15 +1359,32 @@ static langset_t bm_guess_languages(int nt, const uint32_t *cp, int n, bm_budget
 		present[bit >> 6] |= (uint64_t) 1 << (bit & 63);
 	}
 
-	for (r = 0; r < li->count; r++) {
-		const lang_parsed *lp = &li->rules[r];
-		if ((lp->req[0] & ~present[0]) | (lp->req[1] & ~present[1])
-				| (lp->req[2] & ~present[2]) | (lp->req[3] & ~present[3])) {
+	/* A match puts the anchor literal on some input position, which fixes where
+	 * the pattern starts. A match only narrows the mask, so rule order does not
+	 * matter, and once no rule of a bucket can still match and narrow the mask,
+	 * later positions skip the bucket. */
+	memcpy(live, present, sizeof live);
+	for (i = 0; i < n; i++) {
+		unsigned b = bm_cp_bit(cp[i]);
+		uint64_t bit = (uint64_t) 1 << (b & 63);
+		if (!(live[b >> 6] & bit)) {
 			continue;
 		}
-		if (bm_atoms_find(lp->as, lp->ae, lp->atoms, lp->na, cp, n)) {
-			if (lp->accept) mask &= lp->mask;
-			else mask &= ~lp->mask;
+		live[b >> 6] &= ~bit;
+		for (r = li->off[b]; r < li->off[b + 1]; r++) {
+			const lang_parsed *lp = &li->rules[r];
+			int p = i - lp->anchor;
+			if ((mask & ~lp->keep) == 0
+					|| (lp->req[0] & ~present[0]) | (lp->req[1] & ~present[1])
+					| (lp->req[2] & ~present[2]) | (lp->req[3] & ~present[3])) {
+				continue;
+			}
+			if (p >= 0 && (!lp->as || p == 0) && (!lp->ae || p + lp->na == n)
+					&& bm_atoms_match_at(cp, n, lp->atoms, lp->na, p)) {
+				mask &= lp->keep;
+			} else {
+				live[b >> 6] |= bit;
+			}
 		}
 	}
 	return mask == 0 ? LS_ANY : mask;
@@ -2053,10 +2075,13 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 static void bm_build_lang_index(const bmpm_lang_set *S, int nt, langset_index *li)
 {
 	size_t r;
+	uint32_t uses[BM_GUESS_BUCKETS] = {0};   /* literal atoms per bm_cp_bit over the whole set */
+	uint32_t fill[BM_GUESS_BUCKETS];
+	uint32_t b;
+	lang_parsed *parsed = pecalloc(S->count ? S->count : 1, sizeof(lang_parsed), 1);
 	li->count = S->count;
-	li->rules = pecalloc(S->count ? S->count : 1, sizeof(lang_parsed), 1);
 	for (r = 0; r < S->count; r++) {
-		lang_parsed *lp = &li->rules[r];
+		lang_parsed *lp = &parsed[r];
 		uint32_t buf[BMPM_CAP_GUESS_CPS];
 		atom_t tmp[BMPM_CAP_GUESS_CPS];
 		int dn = bm_decode_buf_or_fail(S->rules[r].pattern, buf, BMPM_CAP_GUESS_CPS, "language pattern");
@@ -2067,21 +2092,51 @@ static void bm_build_lang_index(const bmpm_lang_set *S, int nt, langset_index *l
 		lp->as = as; lp->ae = ae; lp->na = na;
 		lp->atoms = bm_minit_alloc((na ? (size_t) na : 1) * sizeof(atom_t));
 		if (na) memcpy(lp->atoms, tmp, (size_t) na * sizeof(atom_t));
-		lp->mask = bm_parse_lang_list(nt, S->rules[r].languages);
-		lp->accept = S->rules[r].accept;
+		lp->keep = bm_parse_lang_list(nt, S->rules[r].languages);
+		if (!S->rules[r].accept) lp->keep = ~lp->keep;
 
 		/* Literal atoms must all appear in the input for any match, so
-		 * bm_guess_languages can skip the substring scan when one is absent. */
+		 * bm_guess_languages can skip the rule when one is absent. */
 		{
 			int q;
 			for (q = 0; q < na; q++) {
 				if (!tmp[q].is_class) {
 					unsigned bit = bm_cp_bit(tmp[q].lit);
 					lp->req[bit >> 6] |= (uint64_t) 1 << (bit & 63);
+					uses[bit]++;
 				}
 			}
 		}
 	}
+
+	/* Anchor on the literal that the fewest patterns use: it tends to be rare
+	 * in names too, and it keeps the buckets of common letters short. */
+	for (r = 0; r < S->count; r++) {
+		lang_parsed *lp = &parsed[r];
+		int q;
+		lp->anchor = -1;
+		for (q = 0; q < lp->na; q++) {
+			if (!lp->atoms[q].is_class && (lp->anchor < 0
+					|| uses[bm_cp_bit(lp->atoms[q].lit)] < uses[bm_cp_bit(lp->atoms[lp->anchor].lit)])) {
+				lp->anchor = q;
+			}
+		}
+		if (lp->anchor < 0) {
+			zend_error_noreturn(E_CORE_ERROR,
+				"phonetic: generated BMPM language pattern has no literal");
+		}
+		li->off[bm_cp_bit(lp->atoms[lp->anchor].lit) + 1]++;
+	}
+	for (b = 0; b < BM_GUESS_BUCKETS; b++) {
+		fill[b] = li->off[b];
+		li->off[b + 1] += li->off[b];
+	}
+	li->rules = pemalloc((S->count ? S->count : 1) * sizeof(lang_parsed), 1);
+	for (r = 0; r < S->count; r++) {
+		const lang_parsed *lp = &parsed[r];
+		li->rules[fill[bm_cp_bit(lp->atoms[lp->anchor].lit)]++] = *lp;
+	}
+	pefree(parsed, 1);
 }
 
 void bmpm_minit(void)
