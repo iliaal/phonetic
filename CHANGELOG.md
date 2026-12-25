@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `bmpm()` and `bmpm_match()` look up language-guessing rules by a letter the rule needs: 57 parity
+  names encode in 2,311 ns, not 2,747 ns, per call (fastest of 28 runs, PHP 8.3.6, Intel Xeon @
+  2.80GHz x86-64). Same codes. Calls with a forced `$language` don't guess and don't change.
 - `bmpm()` and `bmpm_match()` match final rulesets (`rule_type != BMPM_RULES`) whose pattern code points
   and non-regex context code points are all `< 128`, with `plen`, `nalts`, `sn`, and bucket count each
   `<= 255`, against byte-level tables instead of widening each phoneme to `uint32_t` (all 56 non-empty
