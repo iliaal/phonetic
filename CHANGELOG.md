@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `double_metaphone()` and `double_metaphone_match()` reserve and fold long
+  all-ASCII inputs in one buffer allocation when the raw input exceeds the
+  126-byte stack capacity (after the two-byte prefix) and fits the folded
+  input limit. UTF-8 and malformed-byte fallback retain their previous path.
+  Matching 57 pairs from the bundled parity word list, synthetically padded
+  to 256 bytes, took 659.72 ns instead of 924.81 ns per pair (28.7% less CPU;
+  medians of seven alternating process pairs, PHP 8.4.28, AMD EPYC 9V74 Linux
+  x86-64). Unpadded ASCII names showed a small 2.3% median slowdown; ordinary
+  short Unicode names showed no clear gain. Encodings and matches are unchanged.
+
 - `nysiis()` and `nysiis_match()` trim discarded edge bytes before sizing the
   scratch buffer when an input exceeds 127 raw bytes and either edge is not
   an ASCII letter. Runs of eight spaces or NULs are skipped together; interior

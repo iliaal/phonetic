@@ -155,11 +155,41 @@ static const char *dmet_fold_cp(unsigned cp)
 	}
 }
 
+/* Test whole words without reading past the supplied string. The high-bit
+ * mask is endian-independent; the tail handles unaligned lengths. */
+static zend_always_inline int dmet_all_ascii(const char *src, size_t len)
+{
+	while (len >= sizeof(uint64_t)) {
+		uint64_t word;
+		memcpy(&word, src, sizeof word);
+		if (word & UINT64_C(0x8080808080808080)) return 0;
+		src += sizeof word;
+		len -= sizeof word;
+	}
+	while (len--) {
+		if ((unsigned char) *src++ >= 0x80) return 0;
+	}
+	return 1;
+}
+
 /* Preserve ASCII separators and spaces, but drop unmapped non-ASCII.
  * Dropping a separator such as NBSP can join S + CH into SCH. */
 static int dmet_fold(const char *src, size_t len, dmet_buf *out)
 {
 	size_t i = 0;
+
+	/* Reserve the raw length only when every byte survives folding. */
+	if (len > out->size - out->len && len <= (size_t) DMET_MAX_FOLDED_INPUT
+			&& dmet_all_ascii(src, len)) {
+		dmet_buf_grow(out, len + DMET_POSTPAD);
+		char *dst = out->v + out->len;
+		for (size_t j = 0; j < len; j++) {
+			unsigned char c = (unsigned char) src[j];
+			dst[j] = (c >= 'a' && c <= 'z') ? (char) (c - 'a' + 'A') : (char) c;
+		}
+		out->len += len;
+		return -1; /* Use the existing whole-buffer Slavo classification. */
+	}
 
 	/* A short ASCII prefix fits without growing the buffer. Classify an
 	 * entirely ASCII name here; otherwise fold the suffix as usual and
