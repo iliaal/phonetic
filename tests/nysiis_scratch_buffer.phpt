@@ -14,7 +14,7 @@ foreach ([1, 2, 125, 126, 127, 128, 129, 130, 255, 256, 4096] as $length) {
         $prefix = substr($letters, 0, -3);
         $cases[] = [$prefix . 'AYS', $prefix . 'Y'];
     }
-    // Size the scratch buffer by raw bytes, not by the short cleaned result.
+    // Interior discarded bytes still need safe in-place compaction.
     $cases[] = ['B' . str_repeat("\0\xff-", $length) . 'C', 'BC'];
 }
 // In-place replacement writes must fit even at the last bytes of each buffer.
