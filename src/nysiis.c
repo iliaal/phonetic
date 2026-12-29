@@ -17,6 +17,7 @@
 #include "config.h"
 #endif
 
+#include <stdint.h>
 #include <string.h>
 
 #include "php.h"
@@ -169,11 +170,63 @@ static size_t ny_encode(const char *src, size_t srclen, zend_long max_length, ch
 	return klen;
 }
 
+/* NYSIIS ignores every non-ASCII-letter byte. For long fixed-width input
+ * fields, remove padding before sizing the scratch buffer. Word-sized runs
+ * of spaces or NUL padding are common; memcpy permits unaligned fields. */
+static zend_always_inline int ny_padding_word(const char *src)
+{
+	uint64_t word;
+	memcpy(&word, src, sizeof word);
+	return word == UINT64_C(0x2020202020202020) || word == 0;
+}
+
+static zend_always_inline int ny_is_letter(unsigned char byte)
+{
+	return ((unsigned int) byte | 0x20u) - 'a' <= 'z' - 'a';
+}
+
+static zend_never_inline char *ny_encode_long(const char *src, size_t len,
+	zend_long max_length, char local[NY_LOCAL_CAP], size_t *key_len)
+{
+	while (len >= sizeof(uint64_t) && ny_padding_word(src)) {
+		src += sizeof(uint64_t);
+		len -= sizeof(uint64_t);
+	}
+	while (len != 0 && !ny_is_letter((unsigned char) *src)) {
+		src++;
+		len--;
+	}
+	while (len >= sizeof(uint64_t) && ny_padding_word(src + len - sizeof(uint64_t))) {
+		len -= sizeof(uint64_t);
+	}
+	while (len != 0 && !ny_is_letter((unsigned char) src[len - 1])) {
+		len--;
+	}
+
+	char *key = ny_buffer(len, local);
+	*key_len = ny_encode(src, len, max_length, key);
+	return key;
+}
+
+static zend_always_inline char *ny_encode_input(zend_string *input,
+	zend_long max_length, char local[NY_LOCAL_CAP], size_t *key_len)
+{
+	const char *src = ZSTR_VAL(input);
+	size_t len = ZSTR_LEN(input);
+	if (len > NY_LOCAL_CAP - 2 &&
+			(!ny_is_letter((unsigned char) src[0]) || !ny_is_letter((unsigned char) src[len - 1]))) {
+		return ny_encode_long(src, len, max_length, local, key_len);
+	}
+	char *key = ny_buffer(len, local);
+	*key_len = ny_encode(src, len, max_length, key);
+	return key;
+}
+
 static zend_string *ny_encode_string(zend_string *input, zend_long max_length)
 {
 	char local[NY_LOCAL_CAP];
-	char *key = ny_buffer(ZSTR_LEN(input), local);
-	size_t len = ny_encode(ZSTR_VAL(input), ZSTR_LEN(input), max_length, key);
+	size_t len;
+	char *key = ny_encode_input(input, max_length, local, &len);
 	zend_string *out = len != 0 ? zend_string_init(key, len, 0) : ZSTR_EMPTY_ALLOC();
 	if (key != local) {
 		efree(key);
@@ -231,8 +284,7 @@ PHP_FUNCTION(nysiis_match)
 			unsigned int c = (unsigned char) name[i] | 0x20u;
 			if (c - 'a' <= 'z' - 'a') {
 				if (c == 'a') {
-					char *key = ny_buffer(ZSTR_LEN(a), ka);
-					len_a = ny_encode(name, ZSTR_LEN(a), max_length, key);
+					char *key = ny_encode_input(a, max_length, ka, &len_a);
 					if (key != ka) {
 						efree(key);
 					}
