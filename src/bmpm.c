@@ -33,7 +33,6 @@
 #endif
 
 #include "php.h"
-#include "zend_smart_str.h"
 #include "php_phonetic.h"
 #include "phonetic_utf8.h"
 #include "bmpm_data.h"
@@ -531,31 +530,6 @@ static void pb_reserve(pbuilder *pb, size_t need)
 	}
 }
 
-static void pb_push(pbuilder *pb, const char *lt, size_t ln, const char *rt, size_t rn, langset_t langs)
-{
-	phon_t *p;
-	size_t tot = ln + rn;
-	char *dst;
-
-	pb_reserve(pb, pb->n + 1);
-	p = &pb->a[pb->n];
-	if (tot <= PHON_INL) {
-		p->t = NULL;
-		dst = p->inl;
-		p->cap = PHON_INL;
-	} else {
-		p->t = emalloc(tot + 1);
-		dst = p->t;
-		p->cap = tot;
-	}
-	if (ln) memcpy(dst, lt, ln);
-	if (rn) memcpy(dst + ln, rt, rn);
-	dst[tot] = '\0';
-	p->tn = tot;
-	p->langs = langs;
-	pb->n++;
-}
-
 static size_t pb_next_text_cap(size_t cap, size_t need)
 {
 	size_t nc = cap > PHON_INL ? cap : PHON_INL + 1;
@@ -579,44 +553,73 @@ static void pb_free(pbuilder *pb)
 
 static void pb_seed(pbuilder *pb, langset_t langs)
 {
-	pb_push(pb, "", 0, "", 0, langs);
+	phon_t *p;
+	pb_reserve(pb, 1);
+	p = &pb->a[0];
+	p->t = NULL;
+	p->tn = 0;
+	p->cap = PHON_INL;
+	p->langs = langs;
+	p->inl[0] = '\0';
+	pb->n = 1;
+}
+
+static zend_never_inline void phon_append_heap(phon_t *p, const char *s, size_t sn)
+{
+	size_t tot = p->tn + sn;
+	if (p->t) {
+		if (tot > p->cap) {
+			p->cap = pb_next_text_cap(p->cap, tot);
+			p->t = erealloc(p->t, p->cap + 1);
+		}
+	} else {
+		p->cap = pb_next_text_cap(PHON_INL, tot);
+		p->t = emalloc(p->cap + 1);
+		memcpy(p->t, p->inl, p->tn);
+	}
+	memcpy(p->t + p->tn, s, sn);
+	p->t[tot] = '\0';
+	p->tn = tot;
+}
+
+static zend_always_inline void phon_append(phon_t *p, const char *s, size_t sn)
+{
+	size_t tot = p->tn + sn;
+	if (EXPECTED(tot <= PHON_INL)) {
+		/* p is inline here (heap text already exceeds PHON_INL) */
+		memcpy(p->inl + p->tn, s, sn);
+		p->inl[tot] = '\0';
+		p->tn = tot;
+	} else {
+		phon_append_heap(p, s, sn);
+	}
 }
 
 static void pb_append_all(pbuilder *pb, const char *s, size_t sn)
 {
 	size_t i;
-	for (i = 0; i < pb->n; i++) {
-		phon_t *p = &pb->a[i];
-		size_t tot = p->tn + sn;
-		if (tot <= PHON_INL) {
-			/* src is inline here (heap text already exceeds PHON_INL) */
-			memcpy(p->inl + p->tn, s, sn);
-			p->inl[tot] = '\0';
-		} else if (p->t) {
-			if (tot > p->cap) {
-				p->cap = pb_next_text_cap(p->cap, tot);
-				p->t = erealloc(p->t, p->cap + 1);
-			}
-			memcpy(p->t + p->tn, s, sn);
-			p->t[tot] = '\0';
-		} else {
-			size_t nc = pb_next_text_cap(PHON_INL, tot);
-			char *nt = emalloc(nc + 1);
-			if (p->tn) memcpy(nt, p->inl, p->tn);
-			memcpy(nt + p->tn, s, sn);
-			nt[tot] = '\0';
-			p->t = nt;
-			p->cap = nc;
-		}
-		p->tn = tot;
-	}
+	for (i = 0; i < pb->n; i++) phon_append(&pb->a[i], s, sn);
 }
 
+/* A text shorter than ALT_HEAD is also in head[], zero-filled, so that it can
+ * be appended with one fixed-size copy. */
+#define ALT_HEAD 8
 typedef struct {
 	const char *t;
 	int         tn;
 	langset_t   langs;
+	char        head[ALT_HEAD];
 } alt_t;
+
+static zend_always_inline void phon_append_alt(phon_t *p, const alt_t *alt)
+{
+	if (EXPECTED(alt->tn < ALT_HEAD && p->tn <= sizeof(p->inl) - ALT_HEAD)) {
+		memcpy(p->inl + p->tn, alt->head, ALT_HEAD);
+		p->tn += (size_t) alt->tn;
+	} else {
+		phon_append(p, alt->t, (size_t) alt->tn);
+	}
+}
 
 /* Fill one alt from a phoneme segment, including an optional trailing
  * [lang+list] language restriction. */
@@ -715,13 +718,12 @@ static int bm_parse_phoneme_expr(const char *raw, int nt, alt_t *alts, int cap)
 static zend_result pb_apply(pbuilder *pb, const alt_t *alts, int na, int max, bm_budget *bud)
 {
 	pbuilder out;
-	size_t li;
+	size_t li, cap = (size_t) max;
 	int ai;
-	int done = 0;
 
 	/* One unrestricted alternative over at most max phonemes keeps every
 	 * phoneme and its languages, so extend the texts in place. */
-	if (na == 1 && alts[0].langs == LS_ANY && pb->n <= (size_t) max) {
+	if (na == 1 && alts[0].langs == LS_ANY && pb->n <= cap) {
 		for (li = 0; li < pb->n; li++) {
 			if (pb->a[li].langs == LS_NONE) break;
 		}
@@ -730,25 +732,33 @@ static zend_result pb_apply(pbuilder *pb, const alt_t *alts, int na, int max, bm
 				if (bm_budget_charge_work(bud, pb->a[li].tn + (size_t) alts[0].tn) == FAILURE) {
 					return FAILURE;
 				}
+				phon_append_alt(&pb->a[li], &alts[0]);
 			}
-			if (alts[0].tn) pb_append_all(pb, alts[0].t, (size_t) alts[0].tn);
 			return SUCCESS;
 		}
 	}
 
 	pb_init(&out);
-	for (li = 0; li < pb->n && !done; li++) {
-		for (ai = 0; ai < na; ai++) {
-			langset_t ls = ls_restrict(pb->a[li].langs, alts[ai].langs);
+	pb_reserve(&out, MIN(pb->n * (size_t) na, cap));
+	for (li = 0; li < pb->n && out.n < cap; li++) {
+		const phon_t *src = &pb->a[li];
+		for (ai = 0; ai < na && out.n < cap; ai++) {
+			langset_t ls = ls_restrict(src->langs, alts[ai].langs);
+			phon_t *p;
 			if (ls == LS_NONE) continue;
-			if ((int) out.n < max) {
-				if (bm_budget_charge_work(bud, pb->a[li].tn + (size_t) alts[ai].tn) == FAILURE) {
-					pb_free(&out);
-					return FAILURE;
-				}
-				pb_push(&out, PHON_T(&pb->a[li]), pb->a[li].tn, alts[ai].t, (size_t) alts[ai].tn, ls);
-				if ((int) out.n >= max) { done = 1; break; }
+			if (bm_budget_charge_work(bud, src->tn + (size_t) alts[ai].tn) == FAILURE) {
+				pb_free(&out);
+				return FAILURE;
 			}
+			p = &out.a[out.n++];
+			*p = *src;
+			p->langs = ls;
+			if (UNEXPECTED(src->t)) {
+				p->cap = src->tn + (size_t) alts[ai].tn;
+				p->t = emalloc(p->cap + 1);
+				memcpy(p->t, src->t, src->tn);
+			}
+			phon_append_alt(p, &alts[ai]);
 		}
 	}
 	pb_free(pb);
@@ -884,6 +894,51 @@ typedef struct {
 	alt_t         *alts;
 } arule_t;
 
+/* Set of byte values. */
+typedef struct {
+	uint64_t bits[4];
+} byteset_t;
+
+static zend_always_inline int byteset_has(const byteset_t *set, uint8_t b)
+{
+	return (int) ((set->bits[b >> 6] >> (b & 63)) & 1u);
+}
+
+static void byteset_add(byteset_t *set, uint8_t b)
+{
+	set->bits[b >> 6] |= (uint64_t) 1 << (b & 63);
+}
+
+/* Add the bytes that can follow the first byte of a match of this rule, 0 for
+ * the end of the text, since phonemes hold no NUL. The set may hold bytes the
+ * rule then rejects, but never lacks one that it accepts. */
+static void bm_arule_add_next(byteset_t *set, const arule_t *ar)
+{
+	const actx_t *c = &ar->rctx;
+
+	if (ar->plen > 1) {
+		byteset_add(set, ar->c1);
+	} else if (c->kind == CTX_EQ) {
+		byteset_add(set, c->sn ? c->u.s[0] : 0);
+	} else if (c->kind == CTX_PREFIX && c->sn > 0) {
+		byteset_add(set, c->u.s[0]);
+	} else if (c->kind == CTX_CLASS_ONLY || c->kind == CTX_CLASS_FIRST) {
+		/* Members, or with should == 0 every other byte but the end. */
+		uint64_t flip = c->should ? 0 : ~(uint64_t) 0;
+		set->bits[0] |= (c->u.cls.lo ^ flip) & ~(uint64_t) 1;
+		set->bits[1] |= c->u.cls.hi ^ flip;
+		set->bits[2] |= flip;
+		set->bits[3] |= flip;
+	} else if (c->kind == CTX_REGEX && c->u.full->as && c->u.full->na > 0) {
+		int b;
+		for (b = 1; b < 256; b++) {
+			if (bm_atom_match8(&c->u.full->atoms[0], (uint32_t) b)) byteset_add(set, (uint8_t) b);
+		}
+	} else {
+		memset(set, 0xff, sizeof(*set));
+	}
+}
+
 /* One bucket entry: the rule, its pattern length and second code point
  * (0 for one-code-point patterns), so a length or second-code-point reject
  * skips the decoded rule. */
@@ -908,6 +963,7 @@ typedef struct {
 	arule_t      *aorder;          /* flat ASCII rules in bucket order for final rulesets, or NULL */
 	int           abk_off[128];
 	int           abk_cnt[128];
+	byteset_t    *anext;           /* [nbk] bytes that can follow a match's first byte, with aorder */
 } ruleset_index;
 
 static ruleset_index *g_rs_index;   /* [bmpm_rulesets_count] */
@@ -1020,7 +1076,7 @@ static zend_result bm_final_transcribe(pbuilder *sub, const ruleset_index *ix,
 			int adv = 1, found = 0;
 			unsigned char ch = pt[i];
 			int cnt = ch < 128 ? ix->abk_cnt[ch] : 0;
-			if (cnt > 0) {
+			if (cnt > 0 && byteset_has(&ix->anext[ix->ascii_bk[ch]], pt[i + 1])) {
 				const arule_t *base = ix->aorder + ix->abk_off[ch];
 				int rem = tn - i;
 				int t;
@@ -1239,64 +1295,54 @@ static zend_result bm_apply_final(pbuilder *pb, const bmpm_ruleset *rs, const ru
 	return SUCCESS;
 }
 
-static char *pb_makestring(pbuilder *pb, size_t *outlen, bm_budget *bud)
+static zend_string *pb_makestring(const pbuilder *pb, bm_budget *bud)
 {
-	smart_str s = {0};
 	size_t i;
 	size_t len = pb->n ? pb->n - 1 : 0;
+	zend_string *out;
+	char *d;
 	for (i = 0; i < pb->n; i++) {
 		len += pb->a[i].tn;
 	}
 	if (bm_budget_charge_output(bud, len) == FAILURE) {
 		return NULL;
 	}
+	if (len == 0) {
+		return ZSTR_EMPTY_ALLOC();
+	}
+	out = zend_string_alloc(len, 0);
+	d = ZSTR_VAL(out);
 	for (i = 0; i < pb->n; i++) {
-		if (i) smart_str_appendc(&s, '|');
-		smart_str_appendl(&s, PHON_T(&pb->a[i]), pb->a[i].tn);
+		if (i) *d++ = '|';
+		memcpy(d, PHON_T(&pb->a[i]), pb->a[i].tn);
+		d += pb->a[i].tn;
 	}
-	smart_str_0(&s);
-	if (s.s == NULL) {
-		char *e = emalloc(1);
-		e[0] = '\0';
-		*outlen = 0;
-		return e;
-	}
-	*outlen = ZSTR_LEN(s.s);
-	char *r = estrndup(ZSTR_VAL(s.s), ZSTR_LEN(s.s));
-	smart_str_free(&s);
-	return r;
+	*d = '\0';
+	return out;
 }
 
-static char *bm_pair_string(const char *renc, size_t rr, const char *cenc, size_t cr, size_t *outlen, bm_budget *bud)
+/* Join a prefix split's two encodes as "(rest)-(combined)" and release both. */
+static zend_string *bm_pair_string(zend_string *renc, zend_string *cenc, bm_budget *bud)
 {
-	size_t len;
-	char *out;
-	size_t pos = 0;
+	zend_string *out = NULL;
 
 	/* Leaves are charged once; recursive pairs add only their punctuation. */
-	if (bm_budget_charge_output(bud, 5) == FAILURE) {
-		return NULL;
+	if (bm_budget_charge_output(bud, 5) == SUCCESS) {
+		char *d;
+		out = zend_string_alloc(ZSTR_LEN(renc) + ZSTR_LEN(cenc) + 5, 0);
+		d = ZSTR_VAL(out);
+		*d++ = '(';
+		memcpy(d, ZSTR_VAL(renc), ZSTR_LEN(renc));
+		d += ZSTR_LEN(renc);
+		memcpy(d, ")-(", 3);
+		d += 3;
+		memcpy(d, ZSTR_VAL(cenc), ZSTR_LEN(cenc));
+		d += ZSTR_LEN(cenc);
+		*d++ = ')';
+		*d = '\0';
 	}
-	if (rr > SIZE_MAX - cr || rr + cr > SIZE_MAX - 5) {
-		php_error_docref(NULL, E_ERROR, "phonetic: BMPM prefix pair exceeds allocation limit");
-	}
-	len = rr + cr + 5;
-	out = safe_emalloc(len, 1, 1);
-
-	out[pos++] = '(';
-	if (rr) {
-		memcpy(out + pos, renc, rr);
-		pos += rr;
-	}
-	memcpy(out + pos, ")-(", 3);
-	pos += 3;
-	if (cr) {
-		memcpy(out + pos, cenc, cr);
-		pos += cr;
-	}
-	out[pos++] = ')';
-	out[pos] = '\0';
-	*outlen = pos;
+	zend_string_release(renc);
+	zend_string_release(cenc);
 	return out;
 }
 
@@ -1436,10 +1482,10 @@ static int bm_is_ws(uint32_t c)
 
 /* Prefix recursion preserves a forced language (LS_NONE means guess).
  * This deliberately differs from Commons Codec, which re-guesses split variants. */
-static char *bm_encode_sub(int nt, int rt, langset_t forced, const uint32_t *cp, int n, size_t *outlen, int depth, bm_budget *bud);
+static zend_string *bm_encode_sub(int nt, int rt, langset_t forced, const uint32_t *cp, int n, int depth, bm_budget *bud);
 
-static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
-                         const uint32_t *cp, int n, size_t *outlen, int depth, bm_budget *bud)
+static zend_string *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
+                         const uint32_t *cp, int n, int depth, bm_budget *bud)
 {
 	const char *single;
 	int slot = BM_RS_SLOT_ANY;
@@ -1475,26 +1521,22 @@ static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
 
 	if (nt == BMPM_GEN && depth < BMPM_MAX_PREFIX_DEPTH) {
 		if (tn >= 2 && tcp[0] == 'd' && tcp[1] == 0x27) {
-			size_t rr, cr;
 			uint32_t *cbuf = safe_emalloc(tn, sizeof(uint32_t), 0);
-			char *renc, *cenc, *out;
+			zend_string *renc, *cenc;
 			cbuf[0] = 'd';
 			memcpy(cbuf + 1, tcp + 2, (size_t) (tn - 2) * sizeof(uint32_t));
-			renc = bm_encode_sub(nt, rt, forced, tcp + 2, tn - 2, &rr, depth + 1, bud);
+			renc = bm_encode_sub(nt, rt, forced, tcp + 2, tn - 2, depth + 1, bud);
 			if (renc == NULL) {
 				efree(cbuf);
 				return NULL;
 			}
-			cenc = bm_encode_sub(nt, rt, forced, cbuf, tn - 1, &cr, depth + 1, bud);
+			cenc = bm_encode_sub(nt, rt, forced, cbuf, tn - 1, depth + 1, bud);
 			efree(cbuf);
 			if (cenc == NULL) {
-				efree(renc);
+				zend_string_release(renc);
 				return NULL;
 			}
-			out = bm_pair_string(renc, rr, cenc, cr, outlen, bud);
-			efree(renc);
-			efree(cenc);
-			return out;
+			return bm_pair_string(renc, cenc, bud);
 		}
 		{
 			int pi;
@@ -1502,10 +1544,9 @@ static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
 				const char *l = gen_prefix_order[pi];
 				int ll = (int) strlen(l);
 				int k;
-				size_t rr, cr;
 				int remn;
 				uint32_t *cbuf;
-				char *renc, *cenc, *out;
+				zend_string *renc, *cenc;
 
 				if (tn < ll + 1 || !bm_cp_eq_ascii(tcp, ll, l) || tcp[ll] != ' ') {
 					continue;
@@ -1516,21 +1557,18 @@ static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
 					cbuf[k] = (uint32_t) (unsigned char) l[k];
 				}
 				memcpy(cbuf + ll, tcp + ll + 1, (size_t) remn * sizeof(uint32_t));
-				renc = bm_encode_sub(nt, rt, forced, tcp + ll + 1, remn, &rr, depth + 1, bud);
+				renc = bm_encode_sub(nt, rt, forced, tcp + ll + 1, remn, depth + 1, bud);
 				if (renc == NULL) {
 					efree(cbuf);
 					return NULL;
 				}
-				cenc = bm_encode_sub(nt, rt, forced, cbuf, ll + remn, &cr, depth + 1, bud);
+				cenc = bm_encode_sub(nt, rt, forced, cbuf, ll + remn, depth + 1, bud);
 				efree(cbuf);
 				if (cenc == NULL) {
-					efree(renc);
+					zend_string_release(renc);
 					return NULL;
 				}
-				out = bm_pair_string(renc, rr, cenc, cr, outlen, bud);
-				efree(renc);
-				efree(cenc);
-				return out;
+				return bm_pair_string(renc, cenc, bud);
 			}
 		}
 	}
@@ -1542,7 +1580,7 @@ static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
 		uint32_t *jn = safe_emalloc((size_t) tn + 1, sizeof(uint32_t), 0);
 		int jl = 0, nw = 0, a = 0;
 		pbuilder pb;
-		char *out = NULL;
+		zend_string *out = NULL;
 
 		while (a < tn) {
 			int b = a;
@@ -1573,7 +1611,7 @@ static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
 		if (bm_run_main(&pb, rules_main, ix_main, jn, jl, BMPM_MAX_PHONEMES, bud) == SUCCESS
 				&& bm_apply_final(&pb, final1, ix_f1, BMPM_MAX_PHONEMES, bud) == SUCCESS
 				&& bm_apply_final(&pb, final2, ix_f2, BMPM_MAX_PHONEMES, bud) == SUCCESS) {
-			out = pb_makestring(&pb, outlen, bud);
+			out = pb_makestring(&pb, bud);
 		}
 		pb_free(&pb);
 		efree(jn);
@@ -1582,24 +1620,24 @@ static char *bm_encode_core(int nt, int rt, langset_t ls, langset_t forced,
 }
 
 /* Re-guess each unforced split variant: its language may differ from the whole. */
-static char *bm_encode_sub(int nt, int rt, langset_t forced, const uint32_t *cp, int n, size_t *outlen, int depth, bm_budget *bud)
+static zend_string *bm_encode_sub(int nt, int rt, langset_t forced, const uint32_t *cp, int n, int depth, bm_budget *bud)
 {
 	langset_t ls = forced != LS_NONE ? forced : bm_guess_languages(nt, cp, n, bud);
 	if (ls == LS_NONE) {
 		return NULL;
 	}
-	return bm_encode_core(nt, rt, ls, forced, cp, n, outlen, depth, bud);
+	return bm_encode_core(nt, rt, ls, forced, cp, n, depth, bud);
 }
 
 /* Expand dotted capital I to i + combining dot before language guessing and
  * rule contexts, matching Java string lowercase. Guess before trimming or
  * mapping hyphens, matching Lang.guessLanguages. */
-static char *bm_encode_string(int nt, int rt, langset_t forced, const char *input, size_t len, size_t *outlen, bm_budget *bud)
+static zend_string *bm_encode_string(int nt, int rt, langset_t forced, const char *input, size_t len, bm_budget *bud)
 {
 	int n, i, extra = 0, end;
 	uint32_t *cp = ph_u8_decode(input, len, &n);
 	langset_t ls;
-	char *out;
+	zend_string *out;
 
 	bud->output_limit = len * BMPM_MAX_OUTPUT_RATIO;
 	for (i = 0; i < n; i++) if (cp[i] == 0x0130) extra++;
@@ -1618,7 +1656,7 @@ static char *bm_encode_string(int nt, int rt, langset_t forced, const char *inpu
 		return NULL;
 	}
 	for (i = 0; i < n; i++) if (cp[i] == '-') cp[i] = ' ';
-	out = bm_encode_core(nt, rt, ls, forced, cp, n, outlen, 0, bud);
+	out = bm_encode_core(nt, rt, ls, forced, cp, n, 0, bud);
 	efree(cp);
 	return out;
 }
@@ -1696,8 +1734,7 @@ PHP_FUNCTION(bmpm)
 	zend_long name_type = BMPM_GEN;
 	zend_long accuracy = PH_BMPM_APPROX;
 	zend_string *language = NULL;
-	char *result;
-	size_t result_len = 0;
+	zend_string *result;
 	langset_t forced;
 
 	ZEND_PARSE_PARAMETERS_START(1, 4)
@@ -1718,14 +1755,13 @@ PHP_FUNCTION(bmpm)
 	{
 		bm_budget bud = {0};
 		result = bm_encode_string((int) name_type, bm_accuracy_rule_type(accuracy), forced,
-		                       ZSTR_VAL(input), ZSTR_LEN(input), &result_len, &bud);
+		                       ZSTR_VAL(input), ZSTR_LEN(input), &bud);
 	}
 
 	if (result == NULL) {
 		RETURN_THROWS();
 	}
-	RETVAL_STRINGL(result, result_len);
-	efree(result);
+	RETURN_STR(result);
 }
 
 /* Generated phoneme text contains none of '|()-', so splitting also safely
@@ -1837,8 +1873,7 @@ PHP_FUNCTION(bmpm_match)
 	zend_long name_type = BMPM_GEN;
 	zend_long accuracy = PH_BMPM_APPROX;
 	zend_string *language = NULL;
-	char *ra, *rb;
-	size_t ral = 0, rbl = 0;
+	zend_string *ra, *rb;
 	langset_t forced;
 	zend_bool matched;
 
@@ -1862,30 +1897,30 @@ PHP_FUNCTION(bmpm_match)
 	/* Each operand gets a full, independent encode budget. */
 	bm_budget buda = {0}, budb = {0};
 
-	ra = bm_encode_string((int) name_type, bm_accuracy_rule_type(accuracy), forced, ZSTR_VAL(a), ZSTR_LEN(a), &ral, &buda);
+	ra = bm_encode_string((int) name_type, bm_accuracy_rule_type(accuracy), forced, ZSTR_VAL(a), ZSTR_LEN(a), &buda);
 	if (ra == NULL) {
 		RETURN_THROWS();
 	}
-	if (ral == 0) {
-		efree(ra);
+	if (ZSTR_LEN(ra) == 0) {
+		zend_string_release(ra);
 		RETURN_FALSE;
 	}
 	if (zend_string_equals(a, b)) {
 		/* Prefix grouping can be nonempty while containing no phonetic tokens. */
-		matched = bmpm_token_count(ra, ral) != 0;
-		efree(ra);
+		matched = bmpm_token_count(ZSTR_VAL(ra), ZSTR_LEN(ra)) != 0;
+		zend_string_release(ra);
 		RETURN_BOOL(matched);
 	}
-	rb = bm_encode_string((int) name_type, bm_accuracy_rule_type(accuracy), forced, ZSTR_VAL(b), ZSTR_LEN(b), &rbl, &budb);
+	rb = bm_encode_string((int) name_type, bm_accuracy_rule_type(accuracy), forced, ZSTR_VAL(b), ZSTR_LEN(b), &budb);
 	if (rb == NULL) {
-		efree(ra);
+		zend_string_release(ra);
 		RETURN_THROWS();
 	}
 
-	matched = bmpm_tokens_intersect(ra, ral, rb, rbl);
+	matched = bmpm_tokens_intersect(ZSTR_VAL(ra), ZSTR_LEN(ra), ZSTR_VAL(rb), ZSTR_LEN(rb));
 
-	efree(ra);
-	efree(rb);
+	zend_string_release(ra);
+	zend_string_release(rb);
 
 	RETURN_BOOL(matched);
 }
@@ -1910,7 +1945,7 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 	ix->decoded = NULL; ix->arena = NULL; ix->order = NULL;
 	ix->bk_cp = NULL; ix->bk_off = NULL; ix->bk_cnt = NULL;
 	ix->nbk = 0; ix->count = rs->count;
-	ix->aorder = NULL;
+	ix->aorder = NULL; ix->anext = NULL;
 	memset(ix->abk_off, 0, sizeof(ix->abk_off));
 	memset(ix->abk_cnt, 0, sizeof(ix->abk_cnt));
 	for (k = 0; k < 128; k++) ix->ascii_bk[k] = -1;
@@ -1938,6 +1973,11 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 		na = bm_parse_phoneme_expr(rs->rules[i].phoneme, rs->name_type, tmp_alts, BMPM_CAP_PHONEME_ALTS + 1);
 		ix->decoded[i].alts = bm_minit_alloc((na ? (size_t) na : 1) * sizeof(alt_t));
 		if (na) memcpy(ix->decoded[i].alts, tmp_alts, (size_t) na * sizeof(alt_t));
+		for (k = 0; k < na; k++) {
+			alt_t *alt = &ix->decoded[i].alts[k];
+			memset(alt->head, 0, ALT_HEAD);
+			if (alt->tn < ALT_HEAD) memcpy(alt->head, alt->t, (size_t) alt->tn);
+		}
 		ix->decoded[i].nalts = na;
 	}
 
@@ -2006,6 +2046,7 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 		if (all_ascii) {
 			int total_b = 0;
 			arule_t *ao = pecalloc(rs->count, sizeof(arule_t), 1);
+			ix->anext = pecalloc((size_t) nf, sizeof(byteset_t), 1);
 			for (k = 0; k < 128; k++) {
 				int bk = ix->ascii_bk[k];
 				int off, cnt, j;
@@ -2064,6 +2105,7 @@ static void bm_build_ruleset_index(const bmpm_ruleset *rs, ruleset_index *ix)
 						ar->skip_c1 = (uint8_t) (j + 1);
 					}
 				}
+				for (j = 0; j < cnt; j++) bm_arule_add_next(&ix->anext[bk], &ao[total_b + j]);
 				total_b += cnt;
 			}
 			ix->aorder = ao;
@@ -2179,6 +2221,7 @@ void bmpm_mshutdown(void)
 			if (ix->bk_off) pefree(ix->bk_off, 1);
 			if (ix->bk_cnt) pefree(ix->bk_cnt, 1);
 			if (ix->aorder) pefree(ix->aorder, 1);
+			if (ix->anext) pefree(ix->anext, 1);
 		}
 		pefree(g_rs_index, 1);
 		g_rs_index = NULL;

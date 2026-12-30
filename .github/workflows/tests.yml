@@ -145,6 +145,8 @@ jobs:
           make -j$(nproc)
       - name: Check parity against frozen Commons golden
         run: php -d extension="$(pwd)/modules/phonetic.so" scripts/oracle/parity/check.php
+      - name: Check that final passes skip rules by their next byte
+        run: php scripts/tests/count_final_rule_checks.php
 
   linux:
     name: PHP ${{ matrix.php }} - Linux
