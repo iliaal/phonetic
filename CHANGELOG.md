@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   right-padded fields took 157.62 ns instead of 436.48 ns per pair (63.9% less
   CPU, PHP 8.4.28, AMD EPYC 9V74 Linux x86-64), and incremental peak PHP heap
   was 64 instead of 384 bytes. Keys and match results are unchanged.
+- `bmpm()` and `bmpm_match()` skip final rules that the next byte rules out and copy phoneme texts
+  with fixed-size moves: 57 parity names encode in 1,336 ns, not 1,903 ns, per `bmpm()` call (median
+  of 21 runs, PHP 8.3.6, Intel Xeon @ 2.30GHz Linux x86-64). Same codes.
 - `bmpm()` and `bmpm_match()` look up language-guessing rules by a letter the rule needs: 57 parity
   names encode in 2,311 ns, not 2,747 ns, per call (fastest of 28 runs, PHP 8.3.6, Intel Xeon @
   2.80GHz x86-64). Same codes. Calls with a forced `$language` don't guess and don't change.
