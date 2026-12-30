@@ -86,6 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dm_soundex()` tests each rule with one masked word compare and parses rule codes once: 105 surnames
   encode in 201 ns instead of 242 ns per call, and `dm_soundex_match()` on adjacent pairs in 338 ns instead
   of 439 ns (median of 5x31 runs, PHP 8.3, Linux x86-64, Intel Xeon Processor). Codes unchanged.
+- `dm_soundex()` and `dm_soundex_match()` skip complete eight-byte edge
+  words containing only ASCII spaces and tabs when input is at least 32
+  bytes and begins or ends with one of those bytes. Comparing adjacent pairs
+  of the bundled 57 parity names, synthetically padded to 256 bytes, took
+  374.78 ns instead of 786.26 ns with right space padding (52.3% less CPU),
+  386.02 ns instead of 709.53 ns with left space padding (45.6% less), and
+  379.61 ns instead of 737.58 ns with alternating space/tab right padding
+  (48.5% less), medians of seven alternating process pairs on PHP 8.4.28,
+  AMD EPYC 9V74 Linux x86-64. Unpadded and interior-only padding controls
+  had overlapping timings. Codes, matches and error behavior are unchanged.
 
 ## [0.5.0] - 2026-11-20
 
