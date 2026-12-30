@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `match_rating()` and `match_rating_compare()` skip complete eight-byte
+  words of ASCII spaces and tabs at either edge of inputs of at least 32
+  bytes during encoding, sharing the existing DM Soundex padding helper.
+  Raw equality and trivial-input checks are unchanged. Comparing adjacent
+  names from the bundled 57-name parity list, synthetically padded to 256
+  bytes, used 69.9% less CPU for spaces and 72.5% less for mixed spaces/tabs
+  (median paired reductions across seven alternating process pairs, PHP
+  8.4.28, AMD EPYC 9V74 Linux x86-64). Unpadded and full-width controls
+  showed no reliable improvement; keys and match results are unchanged.
+
 - `double_metaphone()` and `double_metaphone_match()` reserve and fold long
   all-ASCII inputs in one buffer allocation when the raw input exceeds the
   126-byte stack capacity (after the two-byte prefix) and fits the folded

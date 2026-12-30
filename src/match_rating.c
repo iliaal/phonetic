@@ -138,6 +138,13 @@ static size_t mra_encode(const char *src, size_t len, char out[6])
 	size_t i = 0, n = 0;
 	char pending = 0;
 
+	/* Edge spaces and tabs are discarded by cleaning. Leave raw equality
+	 * and trivial-input checks outside this optimization. */
+	if (UNEXPECTED(len >= 32 && (src[0] == ' ' || src[0] == '\t'
+		|| src[len - 1] == ' ' || src[len - 1] == '\t'))) {
+		ph_trim_space_tab_words(&src, &len);
+	}
+
 	while (i < len) {
 		unsigned char c = (unsigned char) src[i];
 		if (c < 0x80) {
