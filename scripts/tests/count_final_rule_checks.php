@@ -14,7 +14,8 @@ $dir = sys_get_temp_dir() . '/bmpm_rule_checks_' . getmypid();
 mkdir($dir);
 chdir($dir);
 $sources = implode(' ', array_map('escapeshellarg', ["$root/phonetic.c", ...glob("$root/src/*.c")]));
-passthru('gcc -w -O0 --coverage -shared -fPIC -DHAVE_CONFIG_H -DCOMPILE_DL_PHONETIC=1 '
+/* -D_GNU_SOURCE as in the phpize build: newer glibc hides memrchr() without it. */
+passthru('gcc -w -O0 --coverage -shared -fPIC -D_GNU_SOURCE -DHAVE_CONFIG_H -DCOMPILE_DL_PHONETIC=1 '
     . escapeshellarg("-I$root") . ' ' . escapeshellarg("-I$root/src") . ' '
     . trim((string) shell_exec('php-config --includes')) . " $sources -o counted.so");
 
