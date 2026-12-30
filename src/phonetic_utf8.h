@@ -18,6 +18,29 @@
 
 #include "php.h"
 
+/* A word of ASCII spaces and/or tabs becomes bytes 0x00 or 0x29
+ * after xor with spaces. Reconstruct each byte from its low bit to
+ * recognize exactly those two values. Both are ASCII whitespace and
+ * neither can continue a preceding multibyte sequence. */
+static zend_always_inline int ph_space_tab_word(const char *src)
+{
+	uint64_t word;
+	memcpy(&word, src, sizeof(word));
+	word ^= UINT64_C(0x2020202020202020);
+	return word == (word & UINT64_C(0x0101010101010101)) * 0x29u;
+}
+
+static zend_always_inline void ph_trim_space_tab_words(const char **src, size_t *len)
+{
+	while (*len >= sizeof(uint64_t) && ph_space_tab_word(*src)) {
+		*src += sizeof(uint64_t);
+		*len -= sizeof(uint64_t);
+	}
+	while (*len >= sizeof(uint64_t) && ph_space_tab_word(*src + *len - sizeof(uint64_t))) {
+		*len -= sizeof(uint64_t);
+	}
+}
+
 /* Requires len >= 1; *clen receives the byte length. Invalid UTF-8 consumes
  * one raw byte as Latin-1, preserving following characters and forward progress. */
 static zend_always_inline uint32_t ph_u8_next(const char *s, size_t len, int *clen)
