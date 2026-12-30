@@ -513,6 +513,29 @@ static void dms_buf_append(dms_buf *b, const char *s, size_t n)
 	b->len += n;
 }
 
+/* A word of ASCII spaces and/or tabs becomes bytes 0x00 or 0x29
+ * after xor with spaces. Reconstruct each byte from its low bit to
+ * recognize exactly those two values. Both are stripped whitespace and
+ * neither can continue a preceding multibyte sequence. */
+static zend_always_inline int dms_padding_word(const char *src)
+{
+	uint64_t word;
+	memcpy(&word, src, sizeof(word));
+	word ^= UINT64_C(0x2020202020202020);
+	return word == (word & UINT64_C(0x0101010101010101)) * 0x29u;
+}
+
+static zend_never_inline void dms_trim_padding_words(const char **src, size_t *len)
+{
+	while (*len >= sizeof(uint64_t) && dms_padding_word(*src)) {
+		*src += sizeof(uint64_t);
+		*len -= sizeof(uint64_t);
+	}
+	while (*len >= sizeof(uint64_t) && dms_padding_word(*src + *len - sizeof(uint64_t))) {
+		*len -= sizeof(uint64_t);
+	}
+}
+
 /* Clean the input: drop whitespace, lower-case, then apply accent/ligature
  * folding. Output is a UTF-8 byte run. */
 static void dms_cleanup(const char *s, size_t len, dms_buf *out)
@@ -736,7 +759,14 @@ static int dms_codes(zend_string *input, dms_set *out)
 	cleaned.p = cleaned.inl;
 	cleaned.len = 0;
 	cleaned.cap = sizeof cleaned.inl;
-	dms_cleanup(ZSTR_VAL(input), ZSTR_LEN(input), &cleaned);
+	const char *src = ZSTR_VAL(input);
+	size_t len = ZSTR_LEN(input);
+	/* Avoid changing the hot cleanup loop for ordinary names. */
+	if (UNEXPECTED(len >= 32 && (src[0] == ' ' || src[0] == '\t'
+		|| src[len - 1] == ' ' || src[len - 1] == '\t'))) {
+		dms_trim_padding_words(&src, &len);
+	}
+	dms_cleanup(src, len, &cleaned);
 	/* Zero padding lets dms_encode read a full pattern word at any index. */
 	{
 		static const char pad[DMS_CLEAN_PAD] = {0};
