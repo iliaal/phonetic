@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `match_rating_compare()` checks byte-exact equality before ASCII case folding
+  for equal-length inputs of at least 32 bytes, after the existing trivial-input
+  rejection. In the bundled 57-name parity list padded to 256 bytes, distinct
+  copies used 83.0% less CPU; a mixed batch of exact copies, case variants and
+  adjacent names used 36.2% less (median paired reductions, seven alternating
+  process pairs, PHP 8.4.28 on AMD EPYC 9V74 Linux x86-64). Unpadded controls
+  showed no reliable change; unrelated padded pairs had a noisy 4.7% median
+  slowdown. Comparison results are unchanged.
+
 - `nysiis_match()` compares scratch keys directly for non-identical
   operands when either raw input exceeds 127 bytes. It keeps only the first
   encoded key before allocating the second scratch area; short keys fit on

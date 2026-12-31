@@ -189,6 +189,10 @@ static int mra_iequals(const char *a, size_t al, const char *b, size_t bl)
 	if (al != bl) {
 		return 0;
 	}
+	/* Long exact duplicates can avoid folding every byte, especially padded fields. */
+	if (al >= 32 && (a == b || memcmp(a, b, al) == 0)) {
+		return 1;
+	}
 	for (i = 0; i < al; i++) {
 		unsigned char x = (unsigned char) a[i];
 		unsigned char y = (unsigned char) b[i];
