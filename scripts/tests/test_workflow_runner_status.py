@@ -38,7 +38,7 @@ def guards():
             # Require diagnostics in every Tests lane, independent of the
             # implementation. Release guards retain their existing assertions.
             found.append((f"{path.name} guard {index + 1}", "\n".join(lines[start:]),
-                          path.name == "tests.yml"))
+                          path.name in ("tests.yml", "macos.yml")))
     assert found, "no workflow result guards found"
     return found
 
