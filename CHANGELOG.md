@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `nysiis_match()` compares scratch keys directly for non-identical
+  operands when either raw input exceeds 127 bytes. It keeps only the first
+  encoded key before allocating the second scratch area; short keys fit on
+  the stack. On 114 pairs from the bundled 57-name parity list (adjacent
+  names and lowercase/hyphen variants) synthetically padded to 256 bytes,
+  median paired CPU reductions were 15.6% for right spaces, 15.2% for right
+  NULs and 13.3% for left spaces (PHP 8.4.28, AMD EPYC 9V74 Linux x86-64,
+  seven alternating process pairs), with incremental peak PHP memory
+  falling from 64 bytes to zero. Unpadded and long-letter controls had
+  overlapping timing ranges. Keys, match results and empty-key rejection
+  are unchanged.
 - `match_rating()` and `match_rating_compare()` skip complete eight-byte
   words of ASCII spaces and tabs at either edge of inputs of at least 32
   bytes during encoding, sharing the existing DM Soundex padding helper.

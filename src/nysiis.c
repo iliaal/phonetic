@@ -234,17 +234,34 @@ static zend_string *ny_encode_string(zend_string *input, zend_long max_length)
 	return out;
 }
 
-static zend_never_inline zend_bool ny_match_long(zend_string *a, zend_string *b, zend_long max_length)
+static zend_never_inline zend_bool ny_match_long(zend_string *a, zend_string *b,
+	zend_long max_length, char ka[NY_LOCAL_CAP], char kb[NY_LOCAL_CAP])
 {
-	zend_string *ka = ny_encode_string(a, max_length);
+	size_t len_a, len_b;
+	char *first = ny_encode_input(a, max_length, ka, &len_a);
 	zend_bool matched = 0;
 
-	if (ZSTR_LEN(ka) != 0) {
-		zend_string *kb = ny_encode_string(b, max_length);
-		matched = zend_string_equals(ka, kb);
-		zend_string_release(kb);
+	if (len_a != 0) {
+		/* Retain only the encoded key before allocating the second scratch
+		 * buffer. Padded fields and ordinary bounded keys fit on the stack. */
+		if (first != ka) {
+			if (len_a <= NY_LOCAL_CAP) {
+				memcpy(ka, first, len_a);
+				efree(first);
+				first = ka;
+			} else {
+				first = erealloc(first, len_a);
+			}
+		}
+		char *second = ny_encode_input(b, max_length, kb, &len_b);
+		matched = len_a == len_b && memcmp(first, second, len_a) == 0;
+		if (second != kb) {
+			efree(second);
+		}
 	}
-	zend_string_release(ka);
+	if (first != ka) {
+		efree(first);
+	}
 	return matched;
 }
 
@@ -298,7 +315,7 @@ PHP_FUNCTION(nysiis_match)
 
 	/* Do not keep two heap-sized work areas live for long operands. */
 	if (ZSTR_LEN(a) > NY_LOCAL_CAP - 2 || ZSTR_LEN(b) > NY_LOCAL_CAP - 2) {
-		RETURN_BOOL(ny_match_long(a, b, max_length));
+		RETURN_BOOL(ny_match_long(a, b, max_length, ka, kb));
 	}
 
 	len_a = ny_encode(ZSTR_VAL(a), ZSTR_LEN(a), max_length, ka);
