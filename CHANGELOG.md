@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffers after a deferred PHP memory-limit error, rather than continuing
   until the hard memory limit terminates the process without shutdown.
 
+- NYSIIS encoding and matching stop after deferred PHP memory-limit errors
+  and release the scratch keys and any partial output. Oversized input no
+  longer continues allocating through the deferred error until the hard
+  memory limit terminates the process without shutdown.
+
 ### Performance
 
 - `match_rating_compare()` checks byte-exact equality before ASCII case folding
