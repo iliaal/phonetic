@@ -77,10 +77,28 @@ static zend_always_inline char ny_transcode(char prev, char curr, char next, cha
 
 #define NY_LOCAL_CAP 129
 
+/* Defer to the engine's fatal error after releasing all live scratch storage. */
+static zend_always_inline bool ny_has_oom(void)
+{
+#ifdef ZEND_HAS_OOM
+	return ZEND_HAS_OOM();
+#else
+	return false;
+#endif
+}
+
 /* Most names fit on the stack; reserve space for two lookahead bytes. */
 static zend_always_inline char *ny_buffer(size_t len, char local[NY_LOCAL_CAP])
 {
-	return len <= NY_LOCAL_CAP - 2 ? local : emalloc(len + 2);
+	if (len <= NY_LOCAL_CAP - 2) {
+		return local;
+	}
+	char *key = emalloc(len + 2);
+	if (ny_has_oom()) {
+		efree(key);
+		return NULL;
+	}
+	return key;
 }
 
 static size_t ny_encode(const char *src, size_t srclen, zend_long max_length, char *s)
@@ -204,6 +222,7 @@ static zend_never_inline char *ny_encode_long(const char *src, size_t len,
 	}
 
 	char *key = ny_buffer(len, local);
+	if (UNEXPECTED(key == NULL)) return NULL;
 	*key_len = ny_encode(src, len, max_length, key);
 	return key;
 }
@@ -218,6 +237,7 @@ static zend_always_inline char *ny_encode_input(zend_string *input,
 		return ny_encode_long(src, len, max_length, local, key_len);
 	}
 	char *key = ny_buffer(len, local);
+	if (UNEXPECTED(key == NULL)) return NULL;
 	*key_len = ny_encode(src, len, max_length, key);
 	return key;
 }
@@ -227,9 +247,14 @@ static zend_string *ny_encode_string(zend_string *input, zend_long max_length)
 	char local[NY_LOCAL_CAP];
 	size_t len;
 	char *key = ny_encode_input(input, max_length, local, &len);
+	if (UNEXPECTED(key == NULL)) return NULL;
 	zend_string *out = len != 0 ? zend_string_init(key, len, 0) : ZSTR_EMPTY_ALLOC();
 	if (key != local) {
 		efree(key);
+	}
+	if (ny_has_oom()) {
+		zend_string_release(out);
+		return NULL;
 	}
 	return out;
 }
@@ -240,6 +265,7 @@ static zend_never_inline zend_bool ny_match_long(zend_string *a, zend_string *b,
 	size_t len_a, len_b;
 	char *first = ny_encode_input(a, max_length, ka, &len_a);
 	zend_bool matched = 0;
+	if (UNEXPECTED(first == NULL)) return 0;
 
 	if (len_a != 0) {
 		/* Retain only the encoded key before allocating the second scratch
@@ -251,12 +277,18 @@ static zend_never_inline zend_bool ny_match_long(zend_string *a, zend_string *b,
 				first = ka;
 			} else {
 				first = erealloc(first, len_a);
+				if (ny_has_oom()) {
+					efree(first);
+					return 0;
+				}
 			}
 		}
 		char *second = ny_encode_input(b, max_length, kb, &len_b);
-		matched = len_a == len_b && memcmp(first, second, len_a) == 0;
-		if (second != kb) {
-			efree(second);
+		if (EXPECTED(second != NULL)) {
+			matched = len_a == len_b && memcmp(first, second, len_a) == 0;
+			if (second != kb) {
+				efree(second);
+			}
 		}
 	}
 	if (first != ka) {
@@ -276,7 +308,9 @@ PHP_FUNCTION(nysiis)
 		Z_PARAM_LONG(max_length)
 	ZEND_PARSE_PARAMETERS_END();
 
-	RETURN_STR(ny_encode_string(input, max_length));
+	zend_string *result = ny_encode_string(input, max_length);
+	if (UNEXPECTED(result == NULL)) return;
+	RETURN_STR(result);
 }
 
 PHP_FUNCTION(nysiis_match)
@@ -302,6 +336,7 @@ PHP_FUNCTION(nysiis_match)
 			if (c - 'a' <= 'z' - 'a') {
 				if (c == 'a') {
 					char *key = ny_encode_input(a, max_length, ka, &len_a);
+					if (UNEXPECTED(key == NULL)) return;
 					if (key != ka) {
 						efree(key);
 					}
