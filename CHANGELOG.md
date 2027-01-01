@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Double Metaphone encoding and matching stop allocating and release live
+  buffers after a deferred PHP memory-limit error, rather than continuing
+  until the hard memory limit terminates the process without shutdown.
+
 ### Performance
 
 - `match_rating_compare()` checks byte-exact equality before ASCII case folding
