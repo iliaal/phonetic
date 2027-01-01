@@ -31,6 +31,7 @@
 #define DMET_SENTINEL '-'
 #define DMET_MAX_FOLDED_INPUT (INT_MAX - (DMET_PREPAD + DMET_POSTPAD + 1))
 #define DMET_INLINE 128
+#define DMET_FOLD_OOM (-2)
 
 /* Byte buffer that lives on the caller's stack until it outgrows DMET_INLINE.
  * Typical names need no heap allocation for the folded input or either code. */
@@ -51,41 +52,55 @@ static zend_always_inline void dmet_buf_init(dmet_buf *b)
 	b->size = DMET_INLINE;
 }
 
+/* Newer engines defer the fatal memory-limit error until returning to PHP.
+ * Stop allocating and release the live buffers before reaching the hard limit. */
+static zend_always_inline bool dmet_has_oom(void)
+{
+#ifdef ZEND_HAS_OOM
+	return ZEND_HAS_OOM();
+#else
+	return false;
+#endif
+}
+
 /* Page-sized steps, like smart_str, keep peak memory on huge inputs at base levels. */
-static zend_never_inline void dmet_buf_grow(dmet_buf *b, size_t n)
+static zend_never_inline bool dmet_buf_grow(dmet_buf *b, size_t n)
 {
 	size_t size = ZEND_MM_ALIGNED_SIZE_EX(zend_safe_address_guarded(1, b->len, n), 4096);
 
-	if (b->v == b->inl) {
-		b->v = emalloc(size);
+	bool from_inline = b->v == b->inl;
+	b->v = from_inline ? emalloc(size) : erealloc(b->v, size);
+	if (dmet_has_oom()) return false;
+	if (from_inline) {
 		memcpy(b->v, b->inl, b->len);
-	} else {
-		b->v = erealloc(b->v, size);
 	}
 	b->size = size;
+	return true;
 }
 
-static zend_always_inline void dmet_buf_putl(dmet_buf *b, const char *s, size_t n)
+static zend_always_inline bool dmet_buf_putl(dmet_buf *b, const char *s, size_t n)
 {
 	if (UNEXPECTED(b->size - b->len < n)) {
-		dmet_buf_grow(b, n);
+		if (!dmet_buf_grow(b, n)) return false;
 	}
 	memcpy(b->v + b->len, s, n);
 	b->len += n;
+	return true;
 }
 
-static zend_always_inline void dmet_buf_putc(dmet_buf *b, char c)
+static zend_always_inline bool dmet_buf_putc(dmet_buf *b, char c)
 {
 	if (UNEXPECTED(b->len == b->size)) {
-		dmet_buf_grow(b, 1);
+		if (!dmet_buf_grow(b, 1)) return false;
 	}
 	b->v[b->len++] = c;
+	return true;
 }
 
 /* Phoneme literals are one or two bytes. */
-static zend_always_inline void dmet_buf_puts(dmet_buf *b, const char *s)
+static zend_always_inline bool dmet_buf_puts(dmet_buf *b, const char *s)
 {
-	dmet_buf_putl(b, s, s[1] ? 2 : 1);
+	return dmet_buf_putl(b, s, s[1] ? 2 : 1);
 }
 
 static zend_always_inline void dmet_buf_free(dmet_buf *b)
@@ -181,7 +196,7 @@ static int dmet_fold(const char *src, size_t len, dmet_buf *out)
 	/* Reserve the raw length only when every byte survives folding. */
 	if (len > out->size - out->len && len <= (size_t) DMET_MAX_FOLDED_INPUT
 			&& dmet_all_ascii(src, len)) {
-		dmet_buf_grow(out, len + DMET_POSTPAD);
+		if (!dmet_buf_grow(out, len + DMET_POSTPAD)) return DMET_FOLD_OOM;
 		char *dst = out->v + out->len;
 		for (size_t j = 0; j < len; j++) {
 			unsigned char c = (unsigned char) src[j];
@@ -218,12 +233,12 @@ static int dmet_fold(const char *src, size_t len, dmet_buf *out)
 		if (cp < 0x80) {
 			/* Avoid LC_CTYPE-dependent toupper(): setlocale() must not change encoding. */
 			char u = (cp >= 'a' && cp <= 'z') ? (char) (cp - 'a' + 'A') : (char) cp;
-			dmet_buf_putc(out, u);
+			if (!dmet_buf_putc(out, u)) return DMET_FOLD_OOM;
 		} else {
 			const char *mapped = dmet_fold_cp((unsigned) cp);
 
 			if (mapped) {
-				dmet_buf_puts(out, mapped);
+				if (!dmet_buf_puts(out, mapped)) return DMET_FOLD_OOM;
 			}
 		}
 	}
@@ -247,7 +262,7 @@ static int dmet_is_slavo(const char *folded, size_t len)
  * codes into the supplied buffers. When max_length > 0, stop once both codes
  * have reached that length (still post-truncate multi-char emissions that
  * overshoot). max_length <= 0 means unlimited (full codes). */
-static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf *secondary,
+static bool dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf *secondary,
 	zend_long max_length, int slavo)
 {
 	int total, start, end, pos;
@@ -256,12 +271,12 @@ static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf
 	size_t cap = (max_length > 0) ? (size_t) max_length : 0;
 
 	if (len == 0) {
-		return;
+		return true;
 	}
 
 	/* Check signed cursor capacity after folding, which can expand Latin letters. */
 	if (len > (size_t) DMET_MAX_FOLDED_INPUT) {
-		return;
+		return true;
 	}
 
 	total = DMET_PREPAD + (int) len + DMET_POSTPAD;
@@ -276,7 +291,7 @@ static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf
 		end--;
 	}
 	if (start > end) {
-		return;
+		return true;
 	}
 
 	if (slavo < 0) {
@@ -292,8 +307,7 @@ static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf
 		pos++;
 	}
 	if (B(start) == 'X') {
-		dmet_buf_putc(primary, 'S');
-		dmet_buf_putc(secondary, 'S');
+		if (!dmet_buf_putc(primary, 'S') || !dmet_buf_putc(secondary, 'S')) return false;
 		pos++;
 	}
 
@@ -798,11 +812,9 @@ static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf
 			}
 		}
 
-		if (pc) {
-			dmet_buf_puts(primary, pc);
-		}
-		if (sc) {
-			dmet_buf_puts(secondary, sc);
+		if ((pc && !dmet_buf_puts(primary, pc))
+				|| (sc && !dmet_buf_puts(secondary, sc))) {
+			return false;
 		}
 		pos += adv;
 
@@ -818,6 +830,7 @@ static void dmet_encode(const char *buf, size_t len, dmet_buf *primary, dmet_buf
 #undef B
 #undef SAT
 
+	return true;
 }
 
 /* Fold + encode one string; max_length <= 0 means full untruncated codes. */
@@ -831,6 +844,10 @@ static int dmet_codes(const char *in, size_t len, uint32_t arg_num, dmet_buf *pr
 	dmet_buf_init(&folded);
 	dmet_buf_putl(&folded, "--", DMET_PREPAD);
 	int slavo = dmet_fold(in, len, &folded);
+	if (slavo == DMET_FOLD_OOM) {
+		dmet_buf_free(&folded);
+		return FAILURE;
+	}
 	folded_len = folded.len - DMET_PREPAD;
 	if (folded_len > (size_t) DMET_MAX_FOLDED_INPUT) {
 		dmet_buf_free(&folded);
@@ -838,8 +855,11 @@ static int dmet_codes(const char *in, size_t len, uint32_t arg_num, dmet_buf *pr
 		return FAILURE;
 	}
 	if (folded_len > 0) {
-		dmet_buf_putl(&folded, "--------", DMET_POSTPAD);
-		dmet_encode(folded.v, folded_len, primary, secondary, max_length, slavo);
+		if (!dmet_buf_putl(&folded, "--------", DMET_POSTPAD)
+				|| !dmet_encode(folded.v, folded_len, primary, secondary, max_length, slavo)) {
+			dmet_buf_free(&folded);
+			return FAILURE;
+		}
 	}
 	dmet_buf_free(&folded);
 	return SUCCESS;
@@ -851,13 +871,25 @@ void dmet_minit(void)
 	dmet_key_alternate = zend_string_init_interned("alternate", sizeof("alternate") - 1, 1);
 }
 
+static zend_always_inline bool dmet_add_code(zval *result, zend_string *key,
+	const dmet_buf *buffer, size_t len)
+{
+	zval code;
+	ZVAL_STRINGL(&code, buffer->v, len);
+	if (dmet_has_oom()) {
+		zval_ptr_dtor(&code);
+		return false;
+	}
+	zend_hash_add_new(Z_ARRVAL_P(result), key, &code);
+	return !dmet_has_oom();
+}
+
 PHP_FUNCTION(double_metaphone)
 {
 	zend_string *input;
 	zend_long max_length = 4;
 	dmet_buf primary, secondary;
 	size_t plen, slen;
-	zval code;
 
 	ZEND_PARSE_PARAMETERS_START(1, 2)
 		Z_PARAM_STR(input)
@@ -870,6 +902,7 @@ PHP_FUNCTION(double_metaphone)
 	if (dmet_codes(ZSTR_VAL(input), ZSTR_LEN(input), 1, &primary, &secondary, max_length) == FAILURE) {
 		dmet_buf_free(&primary);
 		dmet_buf_free(&secondary);
+		if (dmet_has_oom()) return;
 		RETURN_THROWS();
 	}
 
@@ -888,10 +921,11 @@ PHP_FUNCTION(double_metaphone)
 
 	/* Interned keys skip a key allocation and hash per element. */
 	array_init_size(return_value, 2);
-	ZVAL_STRINGL(&code, primary.v, plen);
-	zend_hash_add_new(Z_ARRVAL_P(return_value), dmet_key_primary, &code);
-	ZVAL_STRINGL(&code, secondary.v, slen);
-	zend_hash_add_new(Z_ARRVAL_P(return_value), dmet_key_alternate, &code);
+	if (dmet_has_oom() || !dmet_add_code(return_value, dmet_key_primary, &primary, plen)
+			|| !dmet_add_code(return_value, dmet_key_alternate, &secondary, slen)) {
+		zval_ptr_dtor(return_value);
+		ZVAL_NULL(return_value);
+	}
 
 	dmet_buf_free(&primary);
 	dmet_buf_free(&secondary);
@@ -976,5 +1010,6 @@ out_throw:
 	dmet_buf_free(&sa);
 	dmet_buf_free(&pb);
 	dmet_buf_free(&sb);
+	if (dmet_has_oom()) return;
 	RETURN_THROWS();
 }
