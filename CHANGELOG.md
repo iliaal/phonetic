@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DM Soundex encoding and matching stop after deferred memory-limit errors
+  while growing the cleaned-input buffer, branch sets or their indexes,
+  releasing live scratch storage before returning to PHP.
+
 - Double Metaphone encoding and matching stop allocating and release live
   buffers after a deferred PHP memory-limit error, rather than continuing
   until the hard memory limit terminates the process without shutdown.

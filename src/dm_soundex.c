@@ -31,6 +31,16 @@
 /* Bound per-character branching work on untrusted input. */
 #define DMS_MAX_INPUT PHONETIC_MAX_RULED_INPUT
 
+/* Newer PHP versions defer a memory-limit fatal until the call returns. */
+static zend_always_inline bool dms_has_oom(void)
+{
+#ifdef ZEND_HAS_OOM
+	return ZEND_HAS_OOM();
+#else
+	return false;
+#endif
+}
+
 /* Match Java Character.isWhitespace: exclude no-break spaces and U+0085. */
 static int dms_is_ws(uint32_t cp)
 {
@@ -124,7 +134,7 @@ static zend_always_inline unsigned dms_code_hash(const char *s)
 }
 
 /* (Re)build the index over the current b[0..n-1], sized to keep load <= 0.5. */
-static void dms_hash_build(dms_set *s)
+static bool dms_hash_build(dms_set *s)
 {
 	int size = 32, i;
 
@@ -135,6 +145,7 @@ static void dms_hash_build(dms_set *s)
 		efree(s->hash);
 	}
 	s->hash = ecalloc((size_t) size, sizeof(int));
+	if (dms_has_oom()) return false;
 	s->hmask = size - 1;
 	for (i = 0; i < s->n; i++) {
 		unsigned slot = dms_code_hash(s->b[i].code) & (unsigned) s->hmask;
@@ -143,29 +154,27 @@ static void dms_hash_build(dms_set *s)
 		}
 		s->hash[slot] = i + 1;
 	}
+	return true;
 }
 
-static void dms_set_push(dms_set *s, const dms_branch *br)
+static bool dms_set_push(dms_set *s, const dms_branch *br)
 {
 	if (s->n >= DMS_MAX_BRANCHES) {
-		return;
+		return true;
 	}
 	if (s->n == s->cap) {
 		s->cap *= 2;
-		if (s->b == s->inl) {
-			s->b = emalloc((size_t) s->cap * sizeof(dms_branch));
+		bool from_inline = s->b == s->inl;
+		s->b = from_inline ? emalloc((size_t) s->cap * sizeof(dms_branch))
+			: erealloc(s->b, (size_t) s->cap * sizeof(dms_branch));
+		if (dms_has_oom()) return false;
+		if (from_inline) {
 			memcpy(s->b, s->inl, sizeof s->inl);
-		} else {
-			s->b = erealloc(s->b, (size_t) s->cap * sizeof(dms_branch));
 		}
-		if (s->hash) {
-			dms_hash_build(s);
-		}
+		if (s->hash && !dms_hash_build(s)) return false;
 	}
 	s->b[s->n] = *br;
-	if (!s->hash && s->n + 1 >= DMS_HASH_MIN) {
-		dms_hash_build(s);
-	}
+	if (!s->hash && s->n + 1 >= DMS_HASH_MIN && !dms_hash_build(s)) return false;
 	if (s->hash) {
 		unsigned slot = dms_code_hash(br->code) & (unsigned) s->hmask;
 		while (s->hash[slot]) {
@@ -174,6 +183,7 @@ static void dms_set_push(dms_set *s, const dms_branch *br)
 		s->hash[slot] = s->n + 1;
 	}
 	s->n++;
+	return true;
 }
 
 /* Index of a branch whose accumulated code equals `code`, or -1. Insertion
@@ -203,11 +213,9 @@ static int dms_set_find(const dms_set *s, const char *code)
 
 /* Insert preserving first occurrence (mirrors LinkedHashSet<Branch>, where
  * Branch identity is its accumulated string). */
-static void dms_set_push_dedup(dms_set *s, const dms_branch *br)
+static bool dms_set_push_dedup(dms_set *s, const dms_branch *br)
 {
-	if (dms_set_find(s, br->code) < 0) {
-		dms_set_push(s, br);
-	}
+	return dms_set_find(s, br->code) >= 0 || dms_set_push(s, br);
 }
 
 /* Empty the set for reuse, keeping the branch and hash allocations so the
@@ -496,26 +504,27 @@ typedef struct {
 	char   inl[DMS_CLEAN_INLINE];
 } dms_buf;
 
-static void dms_buf_append(dms_buf *b, const char *s, size_t n)
+static bool dms_buf_append(dms_buf *b, const char *s, size_t n)
 {
 	/* Appends are at most DMS_CLEAN_PAD bytes and cap starts at 256, so one doubling fits. */
 	if (n > b->cap - b->len) {
 		size_t cap = b->cap * 2;
-		if (b->p == b->inl) {
-			b->p = emalloc(cap);
+		bool from_inline = b->p == b->inl;
+		b->p = from_inline ? emalloc(cap) : erealloc(b->p, cap);
+		if (dms_has_oom()) return false;
+		if (from_inline) {
 			memcpy(b->p, b->inl, b->len);
-		} else {
-			b->p = erealloc(b->p, cap);
 		}
 		b->cap = cap;
 	}
 	memcpy(b->p + b->len, s, n);
 	b->len += n;
+	return true;
 }
 
 /* Clean the input: drop whitespace, lower-case, then apply accent/ligature
  * folding. Output is a UTF-8 byte run. */
-static void dms_cleanup(const char *s, size_t len, dms_buf *out)
+static bool dms_cleanup(const char *s, size_t len, dms_buf *out)
 {
 	size_t i = 0;
 
@@ -535,7 +544,7 @@ static void dms_cleanup(const char *s, size_t len, dms_buf *out)
 			}
 			if (out->len == out->cap) {
 				char ch = (char) b;
-				dms_buf_append(out, &ch, 1);
+				if (!dms_buf_append(out, &ch, 1)) return false;
 			} else {
 				out->p[out->len++] = (char) b;
 			}
@@ -553,21 +562,22 @@ static void dms_cleanup(const char *s, size_t len, dms_buf *out)
 
 		if (cp < 0x80) {
 			char c = (char) cp;
-			dms_buf_append(out, &c, 1);
+			if (!dms_buf_append(out, &c, 1)) return false;
 			continue;
 		}
 
 		{
 			const dms_fold_entry *fold = dms_find_fold(cp);
 			if (fold != NULL) {
-				dms_buf_append(out, fold->to, fold->to_len);
+				if (!dms_buf_append(out, fold->to, fold->to_len)) return false;
 			} else {
 				char tmp[DMS_CAP_FOLD_FROM];
 				int width = ph_u8_encode_cp(cp, tmp);
-				dms_buf_append(out, tmp, (size_t) width);
+				if (!dms_buf_append(out, tmp, (size_t) width)) return false;
 			}
 		}
 	}
+	return true;
 }
 
 static int dms_is_vowel(char c)
@@ -594,7 +604,9 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 	dms_set_init(&setB);
 	memset(&init, 0, sizeof init);
 	init.last_null = 1;
-	dms_set_push(cur, &init);
+	/* A fresh set has eight inline slots; seeding cannot allocate. */
+	cur->b[0] = init;
+	cur->n = 1;
 
 	while (index < buflen) {
 		int cplen;
@@ -677,7 +689,10 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 								memcmp(old->lastrep, nb.lastrep, sizeof nb.lastrep) == 0;
 						}
 					}
-					dms_set_push(next, &nb);
+					if (!dms_set_push(next, &nb)) {
+						coded = -1;
+						goto done;
+					}
 				}
 			}
 			if (!unchanged || next->n != previous_n) {
@@ -714,7 +729,10 @@ static int dms_encode(const char *buf, size_t buflen, dms_set *out)
 			br->code[br->len++] = '0';
 		}
 		br->code[DMS_MAX] = '\0';
-		dms_set_push_dedup(out, br);
+		if (!dms_set_push_dedup(out, br)) {
+			coded = -1;
+			goto done;
+		}
 	}
 done:
 	dms_set_free(&setA);
@@ -727,7 +745,7 @@ done:
 static int dms_codes(zend_string *input, dms_set *out)
 {
 	dms_buf cleaned;
-	int coded;
+	int coded = -1;
 
 	dms_set_init(out);
 	if (ZSTR_LEN(input) == 0) {
@@ -743,14 +761,15 @@ static int dms_codes(zend_string *input, dms_set *out)
 		|| src[len - 1] == ' ' || src[len - 1] == '\t'))) {
 		ph_trim_space_tab_words(&src, &len);
 	}
-	dms_cleanup(src, len, &cleaned);
+	if (!dms_cleanup(src, len, &cleaned)) goto done;
 	/* Zero padding lets dms_encode read a full pattern word at any index. */
 	{
 		static const char pad[DMS_CLEAN_PAD] = {0};
-		dms_buf_append(&cleaned, pad, DMS_CLEAN_PAD);
+		if (!dms_buf_append(&cleaned, pad, DMS_CLEAN_PAD)) goto done;
 		cleaned.len -= DMS_CLEAN_PAD;
 	}
 	coded = dms_encode(cleaned.p, cleaned.len, out);
+done:
 	if (cleaned.p != cleaned.inl) {
 		efree(cleaned.p);
 	}
