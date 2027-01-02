@@ -800,6 +800,7 @@ PHP_FUNCTION(dm_soundex)
 
 	if (dms_codes(input, &out) < 0) {
 		dms_set_free(&out);
+		if (dms_has_oom()) return;
 		RETURN_THROWS();
 	}
 	array_init_size(return_value, (uint32_t) out.n);
@@ -834,6 +835,7 @@ PHP_FUNCTION(dm_soundex_match)
 	ca = dms_codes(a, &sa);
 	if (ca < 0) {
 		dms_set_free(&sa);
+		if (dms_has_oom()) return;
 		RETURN_THROWS();
 	}
 	if (!ca) {
@@ -848,6 +850,7 @@ PHP_FUNCTION(dm_soundex_match)
 	if (cb < 0) {
 		dms_set_free(&sa);
 		dms_set_free(&sb);
+		if (dms_has_oom()) return;
 		RETURN_THROWS();
 	}
 

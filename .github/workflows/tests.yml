@@ -283,6 +283,24 @@ jobs:
             --with-php-config=/tmp/php-asan/bin/php-config
           make -j$(nproc)
 
+      - name: Verify DM Soundex deferred OOM on debug PHP
+        env:
+          LD_LIBRARY_PATH: ${{ steps.clang_rt.outputs.dir }}
+        run: |
+          set -euo pipefail
+          export TEST_PHP_EXECUTABLE=/tmp/php-asan/bin/php
+          export TEST_PHP_ARGS="-d extension=$(pwd)/modules/phonetic.so"
+          export NO_INTERACTION=1 REPORT_EXIT_STATUS=1
+          /tmp/php-asan/bin/php -n -r '
+            if (!PHP_DEBUG) exit(1);
+            $deferred = ini_get("memory_hard_limit_percent") !== false;
+            $tracked = memory_get_usage() > 0;
+            echo "debug PHP; deferred OOM: ", $deferred ? "yes" : "no",
+                 "; tracked allocator: ", $tracked ? "yes" : "no", "\n";
+            if ($deferred && !$tracked) exit(1);
+          '
+          /tmp/php-asan/bin/php run-tests.php --show-diff --asan tests/dm_soundex_deferred_oom.phpt
+
       - name: Run tests under ASAN
         env:
           LD_LIBRARY_PATH: ${{ steps.clang_rt.outputs.dir }}

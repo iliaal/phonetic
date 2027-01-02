@@ -15,8 +15,7 @@ if (count($codes) !== 64 || !dm_soundex_match($branch, strtoupper($branch))
 }
 unset($branch, $codes);
 
-if (ini_get('memory_hard_limit_percent') === false || PHP_OS_FAMILY !== 'Linux'
-    || getenv('USE_ZEND_ALLOC') === '0') {
+if (ini_get('memory_hard_limit_percent') === false || PHP_OS_FAMILY !== 'Linux') {
     echo "done\n";
     return;
 }
@@ -82,6 +81,11 @@ $prefix = ['/usr/bin/env', 'USE_ZEND_ALLOC=0', 'USE_TRACKED_ALLOC=1', PHP_BINARY
 [$status, $available] = child([...$prefix, '-r', 'echo memory_get_usage() > 0 ? "tracked" : "unavailable";']);
 if ($status !== 0 || !in_array($available, ['tracked', 'unavailable'], true)) {
     exit("FAIL: tracked allocator probe ($status) $available\n");
+}
+// The debug ASan lanes request the tracked allocator. Do not silently
+// reduce those lanes to ordinary controls when deferred OOM is available.
+if (PHP_DEBUG && getenv('USE_TRACKED_ALLOC') === '1' && $available !== 'tracked') {
+    exit("FAIL: debug tracked allocator unavailable\n");
 }
 if ($available === 'tracked') {
     // The first operand's branch set alone must fit at the second-live margin.
